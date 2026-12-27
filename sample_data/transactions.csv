@@ -1,0 +1,17 @@
+transaction_id,date,description,amount
+nov-001,2026-11-01,November salary,3200.00
+nov-002,2026-11-02,Apartment rent,-1250.00
+nov-003,2026-11-04,Corner coffee,-5.75
+nov-004,2026-11-07,"Market, weekly groceries",-84.23
+nov-005,2026-11-10,Transit pass,-45.00
+nov-006,2026-11-14,Home internet,-65.00
+nov-007,2026-11-19,Returned purchase,24.99
+nov-008,2026-11-23,Dinner with friends,-42.50
+dec-001,2026-12-01,December salary,3200.00
+dec-002,2026-12-02,Apartment rent,-1250.00
+dec-003,2026-12-05,"Market, weekly groceries",-92.47
+dec-004,2026-12-08,Transit pass,-45.00
+dec-005,2026-12-10,Dinner with friends,-58.20
+dec-006,2026-12-14,Home internet,-65.00
+dec-007,2026-12-16,Book shop,-27.99
+dec-008,2026-12-18,Returned purchase,18.50

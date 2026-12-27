@@ -1,0 +1,127 @@
+.st-key-receipts {
+    --receipt-canvas: #F6F8FA;
+    --receipt-surface: #FFFFFF;
+    --receipt-text: #17212E;
+    --receipt-border: #DCE2EA;
+    --receipt-action: #2457D6;
+    --receipt-font: Inter, system-ui, sans-serif;
+    min-width: 0;
+    gap: 16px;
+    padding: 24px;
+    background: var(--receipt-canvas);
+    color: var(--receipt-text);
+    font-family: var(--receipt-font);
+    font-variant-numeric: tabular-nums;
+}
+
+.st-key-receipts :is(h2, h3, p, input, button, [data-testid="stDateInputField"]) {
+    font-family: var(--receipt-font);
+}
+
+.st-key-receipts :is(h2, h3) {
+    padding: 0;
+    color: var(--receipt-text);
+    letter-spacing: -0.025em;
+}
+
+.st-key-receipts h2 {
+    font-size: clamp(1.5rem, 3vw, 2rem);
+}
+
+.st-key-receipts h3 {
+    padding-bottom: 8px;
+    font-size: 1.125rem;
+}
+
+.st-key-receipts :is(.st-key-receipt_upload, .st-key-receipt_review, .st-key-receipt_match) {
+    min-width: 0;
+    gap: 8px;
+    padding: 16px;
+    border-color: var(--receipt-border);
+    background: var(--receipt-surface);
+}
+
+.st-key-receipts [data-testid="stWidgetLabel"] p {
+    color: var(--receipt-text);
+    font-size: 0.8125rem;
+}
+
+.st-key-receipts [data-testid="stFileUploaderDropzone"] {
+    border-color: var(--receipt-border);
+    background: var(--receipt-canvas);
+}
+
+.st-key-receipt_review [data-testid="stHorizontalBlock"] {
+    max-width: 880px;
+    gap: 24px;
+}
+
+.st-key-receipt_review [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child {
+    max-width: 320px;
+}
+
+.st-key-receipt_review [data-testid="stImage"] img {
+    max-width: 100%;
+    max-height: 420px;
+    border: 1px solid var(--receipt-border);
+    border-radius: 8px;
+    background: var(--receipt-canvas);
+    object-fit: contain;
+}
+
+.st-key-receipt_review :is([data-testid="stTextInputRootElement"], [data-testid="stDateInputField"]:not([data-has-error])) {
+    border-color: var(--receipt-border);
+    background: var(--receipt-surface);
+}
+
+.st-key-receipt_review :is([data-testid="stTextInputRootElement"], [data-testid="stDateInputField"]:not([data-has-error])):focus-within {
+    border-color: var(--receipt-action);
+}
+
+.st-key-receipts [data-testid="stBaseButton-primary"]:enabled {
+    border-color: var(--receipt-action);
+    background: var(--receipt-action);
+    color: var(--receipt-surface);
+}
+
+.st-key-receipts :is(button, a):focus-visible {
+    outline: 2px solid var(--receipt-action);
+    outline-offset: 2px;
+}
+
+.st-key-receipt_match :is([data-testid="stDataFrame"], .stDataFrameResizable) {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.st-key-receipt_match .stDataFrameResizable {
+    border-color: var(--receipt-border) !important;
+}
+
+.st-key-receipt_match .dvn-scroller {
+    overscroll-behavior-inline: contain;
+}
+
+.st-key-receipts [data-testid="stText"] {
+    color: var(--receipt-text);
+    font-family: var(--receipt-font);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+@media (max-width: 760px) {
+    .st-key-receipts {
+        padding: 16px;
+    }
+
+    .st-key-receipt_review [data-testid="stHorizontalBlock"] {
+        flex-direction: column;
+        gap: 16px;
+    }
+
+    .st-key-receipt_review [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        flex: 0 0 auto;
+        min-width: 0;
+        width: 100%;
+    }
+}

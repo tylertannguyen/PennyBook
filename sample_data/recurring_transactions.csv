@@ -1,0 +1,8 @@
+transaction_id,date,description,amount
+rec-sub-01,2026-10-05,  Cloud   Music  ,-12.99
+rec-sub-02,2026-11-05,cloud music,-12.99
+rec-sub-03,2026-12-05,Cloud Music,-12.99
+rec-shop-01,2026-10-02,Local Bookshop,-24.99
+rec-shop-02,2026-10-12,Local Bookshop,-24.99
+rec-shop-03,2026-12-01,Local Bookshop,-24.99
+rec-once-01,2026-12-12,Desk lamp,-80.00

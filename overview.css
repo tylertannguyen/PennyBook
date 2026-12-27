@@ -1,0 +1,231 @@
+.st-key-overview {
+    --overview-canvas: #F6F8FA;
+    --overview-surface: #FFFFFF;
+    --overview-text: #17212E;
+    --overview-border: #DCE2EA;
+    --overview-action: #2457D6;
+    --overview-error: #A82925;
+    --overview-font: Inter, system-ui, sans-serif;
+    padding: 24px;
+    gap: 16px;
+    background: var(--overview-canvas);
+    color: var(--overview-text);
+    font-family: var(--overview-font);
+    font-variant-numeric: tabular-nums;
+}
+
+.st-key-overview :is(h1, h3, p, input, button, summary, [data-testid="stMetricValue"]) {
+    font-family: var(--overview-font);
+}
+
+.overview-identity {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 0.8125rem;
+    font-weight: 600;
+}
+
+.overview-demo {
+    border: 1px solid var(--overview-border);
+    border-radius: 8px;
+    padding: 2px 8px;
+    background: var(--overview-surface);
+}
+
+.st-key-overview .st-key-overview_heading h1 {
+    padding: 0;
+    color: var(--overview-text);
+    font-size: clamp(1.75rem, 4vw, 2.5rem);
+    line-height: 1.15;
+    letter-spacing: -0.035em;
+}
+
+.st-key-overview_heading [data-testid="stSelectbox"] {
+    max-width: 224px;
+    margin-left: auto;
+}
+
+.st-key-overview_heading [data-testid="stSelectbox"] [role="group"] {
+    border-color: var(--overview-border);
+    background: var(--overview-surface);
+}
+
+.st-key-overview_heading [data-testid="stSelectbox"] [role="group"]:focus-within {
+    border-color: var(--overview-action);
+}
+
+.st-key-overview :is(.st-key-overview_totals, .st-key-overview_spending, .st-key-overview_budgets) {
+    min-width: 0;
+    border-color: var(--overview-border);
+    background: var(--overview-surface);
+}
+
+.st-key-overview :is(.st-key-overview_spending, .st-key-overview_budgets) {
+    gap: 8px;
+    padding: 16px;
+}
+
+.st-key-overview h3 {
+    padding: 0;
+    color: var(--overview-text);
+    font-size: 1.125rem;
+    letter-spacing: -0.015em;
+}
+
+.st-key-overview_spending [data-testid="stVegaLiteChart"] {
+    margin-top: 16px;
+}
+
+.st-key-overview_totals [data-testid="stColumn"] {
+    min-width: 0;
+    padding: 4px 16px;
+}
+
+.st-key-overview_totals [data-testid="stColumn"] + [data-testid="stColumn"] {
+    border-left: 1px solid var(--overview-border);
+}
+
+.st-key-overview_totals [data-testid="stMetricValue"] {
+    color: var(--overview-text);
+    font-size: clamp(1rem, 4.6vw, 1.875rem);
+    font-weight: 650;
+    letter-spacing: -0.035em;
+    font-variant-numeric: tabular-nums;
+}
+
+.st-key-overview_totals [data-testid="stMetricValue"] :is(div, p) {
+    overflow: visible;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+    white-space: normal;
+}
+
+.st-key-overview_heading [data-testid="stWidgetLabel"] p,
+.st-key-overview_totals [data-testid="stMetricLabel"] p {
+    color: var(--overview-text);
+    font-size: 0.8125rem;
+    white-space: normal;
+}
+
+.st-key-overview .overview-budget-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.overview-budget-row {
+    padding: 8px 0;
+}
+
+.overview-budget-row + .overview-budget-row {
+    border-top: 1px solid var(--overview-border);
+}
+
+.overview-budget-row strong {
+    color: var(--overview-text);
+    font-size: 0.875rem;
+    font-weight: 650;
+}
+
+.overview-budget-row p {
+    margin: 2px 0 4px;
+    color: var(--overview-text);
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.overview-over-budget {
+    color: var(--overview-error);
+    font-weight: 650;
+}
+
+.overview-budget-row progress {
+    display: block;
+    width: 100%;
+    height: 6px;
+    overflow: hidden;
+    appearance: none;
+    border: 0;
+    border-radius: 8px;
+    background: var(--overview-border);
+    accent-color: #64748B;
+}
+
+.overview-budget-row progress::-webkit-progress-bar {
+    background: var(--overview-border);
+}
+
+.overview-budget-row progress::-webkit-progress-value {
+    border-radius: 8px;
+    background: #64748B;
+}
+
+.overview-budget-row progress::-moz-progress-bar {
+    background: #64748B;
+}
+
+.st-key-overview :is([data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"]),
+.st-key-overview .overview-import {
+    border-color: var(--overview-action);
+    background: var(--overview-action);
+    color: #FFFFFF;
+}
+
+.st-key-overview .overview-import {
+    display: inline-block;
+    padding: 8px 16px;
+    border-radius: 8px;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.st-key-overview :is(input, button, a):focus-visible {
+    outline-color: var(--overview-action);
+}
+
+.st-key-overview [data-testid="stSelectbox"] input[role="combobox"] {
+    color: var(--overview-action);
+}
+
+@media (max-width: 760px) {
+    .st-key-overview {
+        padding: 16px;
+    }
+
+    .st-key-overview_panels [data-testid="stHorizontalBlock"]:has(.st-key-overview_spending) {
+        flex-direction: column;
+    }
+
+    .st-key-overview_panels [data-testid="stHorizontalBlock"]:has(.st-key-overview_spending) > [data-testid="stColumn"] {
+        width: 100%;
+    }
+
+    .st-key-overview :is(.st-key-overview_heading, .st-key-overview_totals) [data-testid="stHorizontalBlock"] {
+        flex-wrap: nowrap;
+    }
+
+    .st-key-overview_heading [data-testid="stColumn"] {
+        min-width: 0;
+        flex: 1 1 0;
+    }
+
+    .st-key-overview_heading [data-testid="stColumn"]:last-child:not(:first-child) {
+        flex: 0 0 min(168px, 55%);
+    }
+
+    .st-key-overview_heading [data-testid="stSelectbox"] input[role="combobox"] {
+        padding-inline: 8px 4px;
+    }
+
+    .st-key-overview_totals {
+        padding: 8px;
+    }
+
+    .st-key-overview_totals [data-testid="stColumn"] {
+        flex: 1 1 0;
+        padding: 4px;
+    }
+}

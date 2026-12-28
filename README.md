@@ -1,12 +1,13 @@
 # Pennybook
 
-A local, single-user budgeting app built with Python, Streamlit, and SQLite.
-Import transactions, assign categories, set monthly spending limits, review
-likely monthly charges, and match receipt images to expenses.
+A budgeting app built with Python and Streamlit. Import transactions, assign
+categories, set monthly spending limits, review likely recurring charges, and
+match receipts to expenses. Run it locally with SQLite or host it with Google
+sign-in and PostgreSQL.
 
 ![Pennybook Overview with synthetic December spending and category budgets](docs/overview.png)
 
-## Setup and run
+## Run locally with SQLite
 
 Use Python 3.11 or newer and run the setup from the repository root. The
 release walkthrough was checked on macOS with Python 3.14.2 and Streamlit 1.69.0.
@@ -20,18 +21,144 @@ python -m pip install -r requirements-dev.txt
 Launch Pennybook from the repository root so Streamlit loads `.streamlit/config.toml`.
 
 ```sh
-python -m streamlit run app.py
+python -m streamlit run app.py --server.address=127.0.0.1
 ```
 
 Open [http://127.0.0.1:8501](http://127.0.0.1:8501). Stop the server with Ctrl+C.
 For normal use without pytest, install `requirements.txt` instead.
 Streamlit binds to your own computer and usage telemetry is disabled.
 
-The app creates `data/budget.sqlite3` alongside `app.py`. Transactions, import
+Local mode needs no Google or PostgreSQL setup. It creates
+`data/budget.sqlite3` alongside `app.py`. Transactions, import
 history, category edits, monthly limits, recurring decisions, and receipt
 attachments persist across restarts. Keep personal CSVs and receipt photos
 outside the checkout or in its ignored `work/` folder. The `data/` folder is
 ignored. Back up the SQLite file while the app is stopped.
+
+## Hosted app and public demo
+
+Run the hosted entry point locally to try the landing page.
+
+```sh
+python -m streamlit run streamlit_app.py --server.address=127.0.0.1
+```
+
+Choose **Try the demo** to open a synthetic ledger without signing in. Each browser
+session gets its own temporary SQLite database. Try **Import CSV → Sample statement**
+with the [bank CSV walkthrough](#bank-csv-demo) or select **Use sample Market receipt**
+and confirm the matched expense. Open a private browser window for a fresh demo.
+
+Choose **Continue with Google** for a personal workspace once the secrets below
+are set. On first sign-in, **Import a bank statement** takes you to the CSV
+preview workflow. **Skip setup** lets you browse the workspace immediately. Your
+account and **Sign out** appear in the sidebar. Transactions, budgets, recurring
+decisions, import history, and receipts are saved in PostgreSQL and appear on
+return. Hosted receipt details are entered manually. Optional OCR is available in
+local mode.
+
+### Community Cloud staging checklist
+
+1. **Choose the staging URL.** Publish the reviewed branch with
+   `git push -u origin staging`. In Community Cloud, select **Create app**, then
+   use these settings.
+
+   | Setting | Value |
+   | --- | --- |
+   | Repository | `tylertannguyen/PennyBook` |
+   | Branch | `staging` |
+   | Main file path | `streamlit_app.py` |
+   | Python version | `3.12` |
+   | Custom subdomain | `<STAGING_SUBDOMAIN>` |
+   | Staging URL | `https://<STAGING_SUBDOMAIN>.streamlit.app` |
+
+   Confirm the final hostname before registering the callback. Community Cloud
+   installs the root `requirements.txt`. For a completely anonymous browser
+   check, Cloud sharing must allow public viewers. Cloud describes that setting
+   as **public and searchable**, and apps from public GitHub repositories use it
+   by default. With **Only specific people can view this app**, Streamlit
+   requires viewer sign-in before showing Pennybook. **Try the demo** still
+   bypasses Pennybook sign-in once a viewer reaches the page. Use synthetic data
+   and keep the launch announcement pending review. [Community Cloud sharing](https://docs.streamlit.io/deploy/streamlit-community-cloud/share-your-app)
+
+2. **Set up Google OAuth.** In Google Auth Platform, set the external audience to
+   **Testing**, add `<TEST_USER_A_EMAIL>` and `<TEST_USER_B_EMAIL>`, and create a
+   dedicated **Web application** client. Register the exact authorized redirect
+   URI `https://<STAGING_SUBDOMAIN>.streamlit.app/oauth2callback`. Google can
+   exempt basic OIDC scopes from the Testing user list. Set the same two emails
+   in Pennybook’s `test_user_emails` so the app can restrict personal workspaces
+   to those verified email addresses. Workspace identities still use the OIDC
+   issuer and subject. [Google testing rules](https://support.google.com/cloud/answer/15549945)
+
+3. **Provision staging PostgreSQL.** Use a separate managed database with
+   synthetic data. Connect as its migration owner, create the restricted
+   `pennybook_app` login, and set its password interactively with
+   `\password pennybook_app` in `psql` or through your provider.
+
+   ```sql
+   CREATE ROLE pennybook_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+       NOREPLICATION NOBYPASSRLS NOINHERIT;
+   ```
+
+   Apply [001_hosted_workspaces.sql](migrations/001_hosted_workspaces.sql) once
+   as the migration owner. For example, use a private libpq service for that
+   connection.
+
+   ```sh
+   psql 'service=PENNYBOOK_STAGING_MIGRATIONS' -X -v ON_ERROR_STOP=1 -f migrations/001_hosted_workspaces.sql
+   ```
+
+   Use the runtime login in the app’s connection URL and keep the migration owner
+   credentials in the database provider. Verify the runtime login can connect
+   with certificate verification and gives `pennybook_app` for
+   `SELECT current_user;`. Add the provider’s CA settings if required and
+   percent-encode special characters in the password. Keep parameter logging and
+   verbose SQL error details disabled.
+
+4. **Enter the staging secrets.** Paste this template with your values into
+   **Advanced settings → Secrets** when creating the app, or **Settings →
+   Secrets** for an existing app. Generate a random cookie secret unique to
+   staging with `python -c 'import secrets; print(secrets.token_urlsafe(48))'`.
+
+   ```toml
+   [auth]
+   redirect_uri = "https://<STAGING_SUBDOMAIN>.streamlit.app/oauth2callback"
+   cookie_secret = "<RANDOM_STAGING_COOKIE_SECRET>"
+
+   [auth.google]
+   client_id = "<GOOGLE_STAGING_CLIENT_ID>"
+   client_secret = "<GOOGLE_STAGING_CLIENT_SECRET>"
+   server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+
+   [pennybook]
+   database_url = "postgresql://pennybook_app:<ENCODED_PASSWORD>@<DB_HOST>:<DB_PORT>/<STAGING_DB_NAME>?sslmode=verify-full&sslrootcert=system"
+   test_user_emails = ["<TEST_USER_A_EMAIL>", "<TEST_USER_B_EMAIL>"]
+   ```
+
+   Keep credentials and personal files out of Git. For local hosted-mode testing,
+   use the ignored `.streamlit/secrets.toml` and register
+   `http://localhost:8501/oauth2callback` with your local OAuth client. The
+   callback origin has to match the browser URL. Leave trusted identity-header
+   mappings for `iss`, `sub`, and `is_logged_in` unset.
+
+### Verify staging from fresh browser profiles
+
+- **Anonymous demo.** Open the staging URL in two fresh browser profiles.
+  Choose **Try the demo** in both. Confirm **Cloud Music** in one and check
+  the other still shows a `$0.00` recurring estimate and the same suggestion.
+- **Account A.** Sign in with `<TEST_USER_A_EMAIL>` and check for an empty
+  Overview. Import `sample_data/portfolio_demo.csv`. Expect 19 added and
+  December spending of `$1,551.65`. Categorize the Market purchase as Groceries,
+  set a `$100.00` limit, confirm **Cloud Music**, and attach
+  `sample_data/market_receipt.png` using `Market`, `2026-12-05`, and `92.47`.
+- **Account B.** Sign in with `<TEST_USER_B_EMAIL>` in the other profile. Check
+  for an empty workspace, import the same portfolio file, and verify 19 were
+  added. Check that A’s budget, recurring decision, and receipt are absent.
+  Undo B’s import and verify A’s totals, history, and receipt are still present.
+- **Sign-out and reboot.** Sign out of Pennybook and refresh to check the
+  landing page. Google can keep its own browser session. Reboot the staging app
+  from the Cloud workspace menu, then sign in to A and B again. Check that A’s
+  totals, budget, confirmed charge, and receipt are restored and B’s import is
+  still undone. [Community Cloud reboot](https://docs.streamlit.io/deploy/streamlit-community-cloud/manage-your-app/reboot-your-app)
 
 ## Two-minute demo
 
@@ -39,7 +166,8 @@ Launch with a fresh demo database path. Overview shows **Demo data** with this c
 The included CSVs and receipt image are synthetic.
 
 ```sh
-BUDGET_DEMO=1 BUDGET_DB_PATH=data/portfolio-demo.sqlite3 python -m streamlit run app.py
+BUDGET_DEMO=1 BUDGET_DB_PATH=data/portfolio-demo.sqlite3 \
+  python -m streamlit run app.py --server.address=127.0.0.1
 ```
 
 1. **Import.** Open **Import CSV** and upload `sample_data/portfolio_demo.csv`.
@@ -86,7 +214,7 @@ txn-002,2026-12-05,"Market, groceries",-42.75
 - Amounts accept an optional `+` or `-`, digits, and optionally one or two decimal
   places: `42`, `+42.5`, `-42.75`. Do not include currency symbols, commas,
   surrounding whitespace, scientific notation, or more than two decimal places.
-  Each amount must fit SQLite's signed 64-bit integer cents range:
+  Each amount must fit the signed 64-bit integer cents range:
   `-92233720368547758.08` through `92233720368547758.07` USD.
 - Turn on **Reverse amount signs** for files that use positive expenses and
   negative credits. The preview shows converted amounts. Pennybook treats
@@ -113,7 +241,7 @@ keeps unselected matches, including legitimate repeat purchases. A row you
 chose to skip is available for review again on a later upload.
 
 Click **Confirm import** after reviewing the counts. The app saves the chosen
-rows together in one SQLite transaction, preserves existing categories, and
+rows together in one database transaction, preserves existing categories, and
 reports the added and skipped counts. Changes to the file or its settings require
 a new preview.
 
@@ -229,7 +357,7 @@ group leaves the list and estimate and its saved decision is retained.
    attachment. December spending remains **$1,538.66** throughout the demo.
 
 The app accepts JPG and PNG images up to 10 MB and 25 megapixels and stores the
-image and its link in the local SQLite database.
+image and its link in the active workspace.
 
 ### Optional receipt OCR
 
@@ -291,10 +419,29 @@ These app tests supply sample bytes at the file-uploader boundary because AppTes
 cannot drive the native browser file chooser. They execute the real app and
 database logic; they do not replace either layer.
 
+### Hosted integration tests
+
+Apply the hosted migration to a disposable PostgreSQL database. Supply the
+restricted app login for that database and run the suite. The integration
+tests create synthetic accounts and exercise persistence and cross-account
+access checks against PostgreSQL. Use a separate test database from any
+personal workspace.
+
+```sh
+PENNYBOOK_TEST_POSTGRES_URL='service=pennybook-tests' python -m pytest -q
+```
+
+To check the Google integration after configuring the provider, use two
+separate browser profiles. Import a synthetic file and attach a sample receipt
+in account A. In account B, check that the ledger starts empty and import the
+same file. Check that B has its own history and no receipt from A. Sign A out,
+restart the app, and sign back in to verify its saved workspace.
+
 ## Code layout
 
 ```text
 app.py                         Streamlit page and display formatting
+streamlit_app.py               Hosted sign-in, account navigation, and public demo
 budget/importer.py             CSV mapping, validation, and exact cents conversion
 budget/database.py             SQLite storage, imports, categories, budgets, and receipts
 budget/receipts.py             Receipt field and image validation
@@ -306,6 +453,8 @@ sample_data/portfolio_demo.csv Synthetic ledger with a monthly subscription
 sample_data/bank_statement.csv  Synthetic bank-style CSV without transaction IDs
 sample_data/market_receipt.png  Synthetic receipt for the Market expense
 sample_data/recurring_transactions.csv  Subscription and false-positive demo
+budget/postgres.py             Identity-scoped PostgreSQL storage
+migrations/                    Hosted schema and access policies
 tests/                        Importer, database, and app tests
 ```
 
@@ -314,6 +463,5 @@ parsing amounts, with precision sufficient to avoid rounding. The chart uses
 dollar coordinates for plotting and labels bars with the exact category totals.
 SQL values use bound parameters.
 
-Pennybook is local, single-user, and USD-only. Bank connections, accounts,
-exchange-rate conversion, recurring-charge reminders, other billing intervals,
-and fuzzy merchant matching are deferred.
+Pennybook is USD-only. Bank connections, exchange-rate conversion, recurring-charge
+reminders, other billing intervals, and fuzzy merchant matching are deferred.

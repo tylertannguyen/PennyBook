@@ -606,3 +606,57 @@ def test_receipt_confirmation_and_removal_keep_budget_totals(app):
     assert db.list_transactions("2026-12") == before_transactions
     assert metric_values(restarted) == before_metrics
     assert budget_rows(restarted) == before_budgets
+
+
+def test_public_demo_entry_point_isolates_seed_and_sample_changes(tmp_path, monkeypatch):
+    local_path = tmp_path / "local-budget.sqlite3"
+    monkeypatch.setenv("BUDGET_DB_PATH", str(local_path))
+    entry_point = str(APP_DIR / "streamlit_app.py")
+    first = AppTest.from_file(entry_point, default_timeout=20).run()
+    second = AppTest.from_file(entry_point, default_timeout=20).run()
+    for session in (first, second):
+        assert button(session, "Continue with Google").disabled
+        assert not metric_values(session)
+        button(session, "Try the demo").click().run()
+    assert not first.exception and not second.exception
+    assert not local_path.exists()
+    assert not first.get("file_uploader")
+    first_dir = first.session_state["public_demo_directory"]
+    second_dir = second.session_state["public_demo_directory"]
+    try:
+        first_db = BudgetDatabase(Path(first_dir.name) / "budget.sqlite3")
+        second_db = BudgetDatabase(Path(second_dir.name) / "budget.sqlite3")
+        assert first_db.path != second_db.path
+        assert [batch.rows_added for batch in first_db.list_import_batches()] == [19]
+        baseline = metric_values(second)
+        assert metric_values(first) == baseline
+        assert baseline["Spending"] == "$1,551.65"
+
+        first.checkbox(key="sample_receipt_0").check().run()
+        assert not any(item.label == "Extract receipt details" for item in first.button)
+        assert receipt_matches(first).value["Description"].tolist() == ["Market, weekly groceries"]
+        assert button(first, "Attach receipt").disabled
+        select_receipt_match(first, 0)
+        button(first, "Attach receipt").click().run()
+        assert first_db.list_receipts("dec-003")[0].image == RECEIPT_SAMPLE
+        assert metric_values(first) == baseline
+
+        next(item for item in first.selectbox if item.label == "Sample statement").select(
+            "recurring_transactions.csv",
+        ).run()
+        button(first, "Preview import").click().run()
+        button(first, "Confirm import").click().run()
+        assert not first.exception
+        assert any("4 added · 3 skipped" in item.value for item in first.success)
+        assert metric_values(first)["Spending"] == "$1,656.64"
+        assert len(first_db.list_import_batches()) == 2
+
+        second.run()
+        assert not second.exception
+        assert metric_values(second) == baseline
+        assert [batch.rows_added for batch in second_db.list_import_batches()] == [19]
+        assert second_db.list_receipts("dec-003") == []
+        assert not local_path.exists()
+    finally:
+        first_dir.cleanup()
+        second_dir.cleanup()

@@ -1,21 +1,30 @@
 """Persistent budgeting data, with atomic imports and integer-cent arithmetic."""
 
 from collections.abc import Collection
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
 import re
 import sqlite3
-from typing import Literal
+from typing import Literal, NamedTuple
+from uuid import uuid4
 
+from budget.bills import BILL_FREQUENCIES, BillOverride, ManualBill, charge_key
 from budget.importer import CsvMapping, Transaction, amount_to_cents, parse_csv
 from budget.receipts import ReceiptAttachment, ReceiptFields, validate_receipt_image
 from budget.recurring import RecurringCharge, detect_recurring_charges, normalize_description
+from budget.spending import SpendingComparison, compare_spending, comparison_periods, expense_total, expenses_by_category
+from budget.sqlite_schema import initialize_sqlite
+from budget.transfers import TransferPair, matches_transfer, suggest_transfers, transfer_window
 
 
+DEFAULT_ACCOUNT_ID = "default"
+ACCOUNT_TYPES = {"checking": "Checking", "savings": "Savings", "credit_card": "Credit card"}
+UNCATEGORIZED = "Uncategorized"
 CATEGORIES = (
-    "Uncategorized",
+    UNCATEGORIZED,
     "Housing",
     "Groceries",
     "Dining",
@@ -28,6 +37,35 @@ CATEGORIES = (
     "Income",
     "Other",
 )
+
+
+_IS_TRANSFER = """
+    EXISTS (
+        SELECT 1 FROM transfer_pairs AS pair
+        WHERE (pair.outgoing_account_id, pair.outgoing_transaction_id) = (t.financial_account_id, t.transaction_id)
+           OR (pair.incoming_account_id, pair.incoming_transaction_id) = (t.financial_account_id, t.transaction_id)
+    )
+"""
+
+
+class TransactionRef(NamedTuple):
+    financial_account_id: str
+    transaction_id: str
+
+    @classmethod
+    def from_row(cls, row) -> "TransactionRef":
+        return cls(row["financial_account_id"], row["transaction_id"])
+
+
+@dataclass(frozen=True)
+class FinancialAccount:
+    financial_account_id: str
+    name: str
+    kind: str
+
+
+def _ref(transaction: str | TransactionRef) -> TransactionRef:
+    return TransactionRef(DEFAULT_ACCOUNT_ID, transaction) if isinstance(transaction, str) else transaction
 
 
 @dataclass(frozen=True)
@@ -44,6 +82,8 @@ class ImportBatch:
     rows_added: int
     rows_skipped: int
     undone_at: str | None
+    financial_account_id: str
+    financial_account_name: str
 
 
 @dataclass(frozen=True)
@@ -51,6 +91,10 @@ class ImportUndoPreview:
     batch: ImportBatch
     transaction_count: int
     protected_transactions: list[dict]
+
+
+class BudgetStorageError(RuntimeError):
+    """A storage failure that can be reported without exposing driver details."""
 
 
 class ImportUndoBlockedError(ValueError):
@@ -65,6 +109,8 @@ class ImportUndoBlockedError(ValueError):
 class ImportPreviewRow:
     transaction: Transaction
     status: Literal["new", "same_id", "possible_duplicate"]
+    proposed_category: str = UNCATEGORIZED
+    financial_account_id: str = DEFAULT_ACCOUNT_ID
 
 
 @dataclass(frozen=True)
@@ -94,6 +140,14 @@ class MonthlySummary:
     net_cents: int
 
 
+def _import_batch(row) -> ImportBatch:
+    values = dict(row)
+    for key in ("imported_at", "undone_at"):
+        if isinstance(values[key], datetime):
+            values[key] = values[key].astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    return ImportBatch(**values)
+
+
 def _original_fields(transaction: Transaction) -> dict:
     return {
         "transaction_id": transaction.transaction_id,
@@ -101,6 +155,11 @@ def _original_fields(transaction: Transaction) -> dict:
         "description": transaction.description,
         "amount_cents": transaction.amount_cents,
     }
+
+
+def _category_rule_key(normalized_description: str) -> str:
+    # Keep the unique index small even when a statement supplies a long memo.
+    return sha256(normalized_description.encode("utf-8")).hexdigest()
 
 
 def _month_bounds(month: str) -> tuple[str, str]:
@@ -121,105 +180,64 @@ def _validate_budget_key(month: str, category: str) -> None:
         raise ValueError(f"Unknown category {category!r}.")
 
 
-class BudgetDatabase:
-    """A local SQLite file; connections are closed after every operation."""
+def _bill_cents(amount_usd: str) -> int:
+    amount = amount_to_cents(amount_usd.strip())
+    if amount <= 0:
+        raise ValueError("Enter a bill amount greater than zero.")
+    return amount
 
-    def __init__(self, path: str | Path):
-        if str(path) == ":memory:":
-            raise ValueError("Use a file path so data persists between connections.")
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS transactions (
-                    transaction_id TEXT PRIMARY KEY NOT NULL,
-                    date TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    amount_cents INTEGER NOT NULL
-                        CHECK (typeof(amount_cents) = 'integer'),
-                    category TEXT NOT NULL DEFAULT 'Uncategorized'
-                        CHECK (category IN (
-                            'Uncategorized', 'Housing', 'Groceries', 'Dining',
-                            'Transport', 'Utilities', 'Health', 'Shopping',
-                            'Entertainment', 'Travel', 'Income', 'Other'
-                        ))
-                )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS transactions_date ON transactions(date)"
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS import_batches (
-                    batch_id INTEGER PRIMARY KEY,
-                    filename TEXT NOT NULL,
-                    imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    rows_added INTEGER NOT NULL CHECK (rows_added >= 0),
-                    rows_skipped INTEGER NOT NULL CHECK (rows_skipped >= 0),
-                    undone_at TEXT
-                )
-                """
-            )
-            # Keep the historical IDs after undo, even if a later batch uses them again.
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS import_batch_transactions (
-                    batch_id INTEGER NOT NULL REFERENCES import_batches(batch_id),
-                    transaction_id TEXT NOT NULL,
-                    PRIMARY KEY (batch_id, transaction_id)
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS recurring_decisions (
-                    normalized_description TEXT NOT NULL,
-                    amount_cents INTEGER NOT NULL
-                        CHECK (typeof(amount_cents) = 'integer' AND amount_cents < 0),
-                    decision TEXT NOT NULL
-                        CHECK (decision IN ('confirmed', 'dismissed')),
-                    PRIMARY KEY (normalized_description, amount_cents)
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS category_budgets (
-                    month TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    limit_cents INTEGER NOT NULL
-                        CHECK (typeof(limit_cents) = 'integer' AND limit_cents > 0),
-                    PRIMARY KEY (month, category)
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS receipts (
-                    transaction_id TEXT NOT NULL REFERENCES transactions(transaction_id) ON DELETE CASCADE,
-                    image_hash TEXT NOT NULL,
-                    merchant TEXT NOT NULL CHECK (length(trim(merchant)) > 0),
-                    purchase_date TEXT NOT NULL,
-                    image BLOB NOT NULL CHECK (typeof(image) = 'blob'),
-                    PRIMARY KEY (transaction_id, image_hash)
-                )
-                """
-            )
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+class BudgetStore:
+    """Budget operations shared by SQLite and PostgreSQL."""
 
-    def preview_csv(self, data: bytes, mapping: CsvMapping | None = None) -> list[ImportPreviewRow]:
-        """Validate the complete upload and review matches without writing."""
+    _conflict_scope = ""
+
+    def _session(self, *, write: bool = False):
+        raise NotImplementedError
+
+    def _ensure_default_account(self, connection) -> None:
+        connection.execute(
+            f"""
+            INSERT INTO financial_accounts (financial_account_id, name, kind)
+            VALUES (?, 'Default account', 'checking')
+            ON CONFLICT ({self._conflict_scope}financial_account_id) DO NOTHING
+            """,
+            (DEFAULT_ACCOUNT_ID,),
+        )
+
+    def list_accounts(self) -> list[FinancialAccount]:
+        with self._session() as connection:
+            rows = connection.execute(
+                "SELECT financial_account_id, name, kind FROM financial_accounts ORDER BY name, financial_account_id",
+            ).fetchall()
+        return [FinancialAccount(**dict(row)) for row in rows]
+
+    def create_account(self, name: str, kind: str) -> FinancialAccount:
+        name = name.strip()
+        if not name:
+            raise ValueError("Enter an account name.")
+        if kind not in ACCOUNT_TYPES:
+            raise ValueError("Choose Checking, Savings, or Credit card.")
+        account = FinancialAccount(uuid4().hex, name, kind)
+        with self._session(write=True) as connection:
+            inserted = connection.execute(
+                f"""
+                INSERT INTO financial_accounts (financial_account_id, name, kind) VALUES (?, ?, ?)
+                ON CONFLICT ({self._conflict_scope}name) DO NOTHING
+                """,
+                (account.financial_account_id, account.name, account.kind),
+            ).rowcount
+            if not inserted:
+                raise ValueError("An account with that name already exists.")
+        return account
+
+    def preview_csv(
+        self, data: bytes, mapping: CsvMapping | None = None, *, financial_account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> list[ImportPreviewRow]:
+        """Validate and review matches within the destination account without writing."""
         transactions = parse_csv(data, mapping)
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN")
-            return self._plan_import(connection, transactions)
+        with self._session() as connection:
+            return self._plan_import(connection, transactions, financial_account_id)
 
     def import_csv(
         self,
@@ -229,15 +247,15 @@ class BudgetDatabase:
         skip_duplicate_rows: Collection[int] = (),
         expected_preview: list[ImportPreviewRow] | None = None,
         filename: str | None = None,
+        financial_account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> ImportResult:
         """Validate the preview, then save the chosen rows and their batch atomically."""
         transactions = parse_csv(data, mapping)
         skipped_rows = set(skip_duplicate_rows)
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            preview = self._plan_import(connection, transactions)
+        with self._session(write=True) as connection:
+            preview = self._plan_import(connection, transactions, financial_account_id)
             if expected_preview is not None and preview != expected_preview:
-                raise ImportPreviewChangedError("Saved transactions changed. Preview again before confirming.")
+                raise ImportPreviewChangedError("Saved transactions or category rules changed. Preview again before confirming.")
             possible_duplicates = {
                 item.transaction.row_number for item in preview if item.status == "possible_duplicate"
             }
@@ -245,82 +263,98 @@ class BudgetDatabase:
                 raise ValueError("Only rows flagged as possible duplicates can be selected to skip.")
 
             adding = [
-                item.transaction for item in preview
+                item for item in preview
                 if item.status != "same_id" and item.transaction.row_number not in skipped_rows
             ]
             connection.executemany(
                 """
-                INSERT INTO transactions (transaction_id, date, description, amount_cents)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO transactions (financial_account_id, transaction_id, date, description, amount_cents, category)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                [(item.transaction_id, item.date, item.description, item.amount_cents) for item in adding],
+                [
+                    (
+                        financial_account_id, item.transaction.transaction_id, item.transaction.date,
+                        item.transaction.description, item.transaction.amount_cents, item.proposed_category,
+                    )
+                    for item in adding
+                ],
             )
             result = ImportResult(added=len(adding), skipped=len(transactions) - len(adding))
             batch_id = connection.execute(
-                "INSERT INTO import_batches (filename, rows_added, rows_skipped) VALUES (?, ?, ?)",
-                (filename or "Unnamed CSV", result.added, result.skipped),
-            ).lastrowid
+                """
+                INSERT INTO import_batches (financial_account_id, filename, rows_added, rows_skipped)
+                VALUES (?, ?, ?, ?) RETURNING batch_id
+                """,
+                (financial_account_id, filename or "Unnamed CSV", result.added, result.skipped),
+            ).fetchone()["batch_id"]
             connection.executemany(
                 "INSERT INTO import_batch_transactions (batch_id, transaction_id) VALUES (?, ?)",
-                [(batch_id, item.transaction_id) for item in adding],
+                [(batch_id, item.transaction.transaction_id) for item in adding],
             )
         return result
 
     def list_import_batches(self) -> list[ImportBatch]:
         """Return successful imports newest first, including no-op and undone batches."""
-        with closing(self._connect()) as connection:
+        with self._session() as connection:
             rows = connection.execute(
                 """
-                SELECT batch_id, filename, imported_at, rows_added, rows_skipped, undone_at
-                FROM import_batches ORDER BY batch_id DESC
+                SELECT batch_id, filename, imported_at, rows_added, rows_skipped, undone_at,
+                       financial_account_id, financial_accounts.name AS financial_account_name
+                FROM import_batches JOIN financial_accounts USING (financial_account_id)
+                ORDER BY batch_id DESC
                 """
             ).fetchall()
-        return [ImportBatch(**dict(row)) for row in rows]
+        return [_import_batch(row) for row in rows]
 
     def preview_import_undo(self) -> ImportUndoPreview | None:
         """Describe the latest active batch that added rows, without changing it."""
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN")
+        with self._session() as connection:
             return self._plan_import_undo(connection)
 
-    def _plan_import_undo(self, connection: sqlite3.Connection) -> ImportUndoPreview | None:
+    def _plan_import_undo(self, connection) -> ImportUndoPreview | None:
         row = connection.execute(
             """
-            SELECT batch_id, filename, imported_at, rows_added, rows_skipped, undone_at
-            FROM import_batches WHERE undone_at IS NULL AND rows_added > 0
+            SELECT batch_id, filename, imported_at, rows_added, rows_skipped, undone_at,
+                   financial_account_id, financial_accounts.name AS financial_account_name
+            FROM import_batches JOIN financial_accounts USING (financial_account_id)
+            WHERE undone_at IS NULL AND rows_added > 0
             ORDER BY batch_id DESC LIMIT 1
             """
         ).fetchone()
         if row is None:
             return None
 
-        batch = ImportBatch(**dict(row))
+        batch = _import_batch(row)
         count = connection.execute(
             """
-            SELECT count(*) FROM import_batch_transactions AS owned
-            JOIN transactions USING (transaction_id) WHERE owned.batch_id = ?
+            SELECT count(*) AS transaction_count FROM import_batch_transactions AS owned
+            JOIN transactions USING (transaction_id)
+            WHERE owned.batch_id = ? AND financial_account_id = ?
             """,
-            (batch.batch_id,),
-        ).fetchone()[0]
+            (batch.batch_id, batch.financial_account_id),
+        ).fetchone()["transaction_count"]
         protected = connection.execute(
             """
-            SELECT t.transaction_id, t.date, t.description, t.amount_cents
+            SELECT t.transaction_id, t.date, t.description, t.amount_cents,
+                   t.financial_account_id, financial_accounts.name AS financial_account_name
             FROM import_batch_transactions AS owned
             JOIN transactions AS t USING (transaction_id)
-            WHERE owned.batch_id = ? AND EXISTS (
-                SELECT 1 FROM receipts WHERE receipts.transaction_id = t.transaction_id
+            JOIN financial_accounts ON financial_accounts.financial_account_id = t.financial_account_id
+            WHERE owned.batch_id = ? AND t.financial_account_id = ? AND EXISTS (
+                SELECT 1 FROM receipts
+                WHERE receipts.financial_account_id = t.financial_account_id
+                    AND receipts.transaction_id = t.transaction_id
             )
             ORDER BY t.date, t.transaction_id
             """,
-            (batch.batch_id,),
+            (batch.batch_id, batch.financial_account_id),
         ).fetchall()
         return ImportUndoPreview(batch, count, [dict(item) for item in protected])
 
     def undo_import(self, batch_id: int, *, expected_count: int) -> int:
         """Remove only the reviewed batch's transactions and retain its history."""
-        with closing(self._connect()) as connection, connection:
-            # Serialize the receipt check and deletion with imports and receipt attachments.
-            connection.execute("BEGIN IMMEDIATE")
+        with self._session(write=True) as connection:
+            # The write transaction also serializes concurrent receipt attachments.
             preview = self._plan_import_undo(connection)
             if preview is None or preview.batch.batch_id != batch_id or preview.transaction_count != expected_count:
                 raise ValueError("The latest import changed. Review Import History again before undoing.")
@@ -329,11 +363,11 @@ class BudgetDatabase:
 
             removed = connection.execute(
                 """
-                DELETE FROM transactions WHERE transaction_id IN (
+                DELETE FROM transactions WHERE financial_account_id = ? AND transaction_id IN (
                     SELECT transaction_id FROM import_batch_transactions WHERE batch_id = ?
                 )
                 """,
-                (batch_id,),
+                (preview.batch.financial_account_id, batch_id),
             ).rowcount
             connection.execute(
                 "UPDATE import_batches SET undone_at = CURRENT_TIMESTAMP WHERE batch_id = ?",
@@ -342,8 +376,13 @@ class BudgetDatabase:
         return removed
 
     def _plan_import(
-        self, connection: sqlite3.Connection, transactions: list[Transaction],
+        self, connection, transactions: list[Transaction], financial_account_id: str,
     ) -> list[ImportPreviewRow]:
+        if connection.execute(
+            "SELECT 1 FROM financial_accounts WHERE financial_account_id = ?", (financial_account_id,),
+        ).fetchone() is None:
+            raise ValueError("Choose a destination account in this workspace.")
+        rules = self._category_rules(connection)
         original_by_id: dict[str, dict] = {}
         saved_descriptions: dict[tuple[str, int], set[str]] = {}
         preview: list[ImportPreviewRow] = []
@@ -357,16 +396,16 @@ class BudgetDatabase:
                 stored = connection.execute(
                     """
                     SELECT transaction_id, date, description, amount_cents
-                    FROM transactions WHERE transaction_id = ?
+                    FROM transactions WHERE financial_account_id = ? AND transaction_id = ?
                     """,
-                    (transaction_id,),
+                    (financial_account_id, transaction_id),
                 ).fetchone()
                 existing = dict(stored) if stored is not None else None
                 original_by_id[transaction_id] = incoming if existing is None else existing
 
             if existing is not None:
                 if existing == incoming:
-                    preview.append(ImportPreviewRow(transaction, "same_id"))
+                    preview.append(ImportPreviewRow(transaction, "same_id", financial_account_id=financial_account_id))
                 else:
                     conflicts.append(
                         ImportConflict(transaction.row_number, transaction_id, existing, incoming)
@@ -378,21 +417,23 @@ class BudgetDatabase:
                 saved_descriptions[key] = {
                     normalize_description(row["description"])
                     for row in connection.execute(
-                        "SELECT description FROM transactions WHERE date = ? AND amount_cents = ?",
-                        key,
+                        "SELECT description FROM transactions WHERE financial_account_id = ? "
+                        "AND date = ? AND amount_cents = ?",
+                        (financial_account_id, *key),
                     )
                 }
-            if normalize_description(transaction.description) in saved_descriptions[key]:
-                preview.append(ImportPreviewRow(transaction, "possible_duplicate"))
-            else:
-                preview.append(ImportPreviewRow(transaction, "new"))
+            description = normalize_description(transaction.description)
+            status = "possible_duplicate" if description in saved_descriptions[key] else "new"
+            preview.append(ImportPreviewRow(
+                transaction, status, rules.get(description, UNCATEGORIZED), financial_account_id,
+            ))
 
         if conflicts:
             raise ImportConflictError(conflicts)
         return preview
 
     def list_months(self) -> list[str]:
-        with closing(self._connect()) as connection:
+        with self._session() as connection:
             rows = connection.execute(
                 """
                 SELECT DISTINCT substr(date, 1, 7) AS month
@@ -401,77 +442,143 @@ class BudgetDatabase:
             ).fetchall()
         return [row["month"] for row in rows]
 
+    def _ledger_rows(self, connection, condition: str, parameters: tuple, *, oldest_first: bool = False) -> list[dict]:
+        order = "t.date" if oldest_first else "t.date DESC"
+        rows = connection.execute(
+            f"""
+            SELECT t.financial_account_id, t.transaction_id, t.date, t.description, t.amount_cents,
+                   t.category, f.name AS financial_account_name, {_IS_TRANSFER} AS is_transfer
+            FROM transactions AS t JOIN financial_accounts AS f USING (financial_account_id)
+            WHERE {condition} ORDER BY {order}, t.transaction_id, t.financial_account_id
+            """,
+            parameters,
+        ).fetchall()
+        return [dict(row, is_transfer=bool(row["is_transfer"])) for row in rows]
+
     def list_transactions(self, month: str) -> list[dict]:
         bounds = _month_bounds(month)
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT transaction_id, date, description, amount_cents, category
-                FROM transactions WHERE date >= ? AND date <= ?
-                ORDER BY date DESC, transaction_id ASC
-                """,
-                bounds,
-            ).fetchall()
-        return [dict(row) for row in rows]
+        with self._session() as connection:
+            return self._ledger_rows(connection, "t.date BETWEEN ? AND ?", bounds)
+
+    def list_uncategorized_transactions(self) -> list[dict]:
+        """Return the review inbox across all imported months."""
+        with self._session() as connection:
+            return self._ledger_rows(connection, f"t.category = ? AND NOT {_IS_TRANSFER}", (UNCATEGORIZED,))
 
     def receipt_candidates(self, fields: ReceiptFields) -> list[dict]:
         """Find expenses with the same total and a posting date within three days."""
-        with closing(self._connect()) as connection:
-            return [dict(row) for row in self._receipt_candidates(connection, fields)]
+        with self._session() as connection:
+            return self._receipt_candidates(connection, fields)
 
-    def _receipt_candidates(self, connection: sqlite3.Connection, fields: ReceiptFields) -> list[sqlite3.Row]:
-        return connection.execute(
-            """
-            SELECT transaction_id, date, description, amount_cents FROM transactions
-            WHERE amount_cents = ? AND date BETWEEN ? AND ?
-            ORDER BY date, transaction_id
-            """,
-            (-fields.total_cents, *fields.match_dates()),
-        ).fetchall()
+    def _receipt_candidates(self, connection, fields: ReceiptFields) -> list[dict]:
+        return self._ledger_rows(
+            connection, "t.amount_cents = ? AND t.date BETWEEN ? AND ?",
+            (-fields.total_cents, *fields.match_dates()), oldest_first=True,
+        )
 
-    def attach_receipt(self, transaction_id: str, fields: ReceiptFields, image: bytes) -> bool:
+    def attach_receipt(self, transaction_id: str | TransactionRef, fields: ReceiptFields, image: bytes) -> bool:
         """Attach a verified image to a matching expense once per transaction."""
         validate_receipt_image(image)
         image_hash = sha256(image).hexdigest()
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
+        ref = _ref(transaction_id)
+        with self._session(write=True) as connection:
             matches = self._receipt_candidates(connection, fields)
-            if not any(row["transaction_id"] == transaction_id for row in matches):
+            if not any(TransactionRef.from_row(row) == ref for row in matches):
                 raise ValueError("That expense no longer matches the receipt total and purchase date.")
             result = connection.execute(
-                """
-                INSERT INTO receipts (transaction_id, image_hash, merchant, purchase_date, image)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (transaction_id, image_hash) DO NOTHING
+                f"""
+                INSERT INTO receipts (financial_account_id, transaction_id, image_hash, merchant, purchase_date, image)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT ({self._conflict_scope}financial_account_id, transaction_id, image_hash) DO NOTHING
                 """,
-                (transaction_id, image_hash, fields.merchant.strip(), fields.purchase_date.isoformat(), image),
+                (*ref, image_hash, fields.merchant.strip(), fields.purchase_date.isoformat(), image),
             )
             return result.rowcount == 1
 
-    def list_receipts(self, transaction_id: str) -> list[ReceiptAttachment]:
-        with closing(self._connect()) as connection:
+    def list_receipts(self, transaction_id: str | TransactionRef) -> list[ReceiptAttachment]:
+        with self._session() as connection:
             rows = connection.execute(
                 """
-                SELECT image_hash, merchant, purchase_date, image
-                FROM receipts WHERE transaction_id = ? ORDER BY purchase_date DESC, image_hash
+                SELECT image_hash, merchant, purchase_date, image FROM receipts
+                WHERE financial_account_id = ? AND transaction_id = ?
+                ORDER BY purchase_date DESC, image_hash
                 """,
-                (transaction_id,),
+                _ref(transaction_id),
             ).fetchall()
         return [ReceiptAttachment(**dict(row)) for row in rows]
 
-    def remove_receipt(self, transaction_id: str, image_hash: str) -> None:
+    def remove_receipt(self, transaction_id: str | TransactionRef, image_hash: str) -> None:
         """Delete only the specified attachment from the chosen transaction."""
-        with closing(self._connect()) as connection:
+        with self._session(write=True) as connection:
             connection.execute(
-                "DELETE FROM receipts WHERE transaction_id = ? AND image_hash = ?",
-                (transaction_id, image_hash),
+                "DELETE FROM receipts WHERE financial_account_id = ? AND transaction_id = ? AND image_hash = ?",
+                (*_ref(transaction_id), image_hash),
             )
+
+    def transfer_review(self, month: str) -> tuple[list[TransferPair], list[TransferPair]]:
+        """Return suggested and confirmed pairs touching the selected month."""
+        _month_bounds(month)
+        bounds = transfer_window(month)
+        with self._session() as connection:
+            transactions = self._ledger_rows(connection, "t.date BETWEEN ? AND ?", bounds)
+            links = connection.execute(
+                """
+                SELECT outgoing_account_id, outgoing_transaction_id, incoming_account_id, incoming_transaction_id
+                FROM transfer_pairs AS pair JOIN transactions AS t
+                    ON (pair.outgoing_account_id, pair.outgoing_transaction_id) = (t.financial_account_id, t.transaction_id)
+                WHERE t.date BETWEEN ? AND ? ORDER BY t.date DESC, t.transaction_id, t.financial_account_id
+                """,
+                bounds,
+            ).fetchall()
+        by_ref = {TransactionRef.from_row(row): row for row in transactions}
+        confirmed = []
+        for link in links:
+            outgoing = by_ref[TransactionRef(link["outgoing_account_id"], link["outgoing_transaction_id"])]
+            incoming = by_ref.get(TransactionRef(link["incoming_account_id"], link["incoming_transaction_id"]))
+            if incoming is not None and (outgoing["date"][:7] == month or incoming["date"][:7] == month):
+                confirmed.append(TransferPair(outgoing, incoming))
+        suggested = suggest_transfers([row for row in transactions if not row["is_transfer"]], month)
+        return suggested, confirmed
+
+    def confirm_transfer(self, outgoing: TransactionRef, incoming: TransactionRef) -> None:
+        """Recheck and link the explicitly selected pair under the workspace's write lock."""
+        with self._session(write=True) as connection:
+            rows = self._ledger_rows(
+                connection,
+                "(t.financial_account_id, t.transaction_id) IN ((?, ?), (?, ?))",
+                (*outgoing, *incoming),
+            )
+            by_ref = {TransactionRef.from_row(row): row for row in rows}
+            if len(by_ref) != 2 or not matches_transfer(by_ref[outgoing], by_ref[incoming]):
+                raise ValueError("Choose opposite amounts in different accounts posted within three days.")
+            if any(row["is_transfer"] for row in rows):
+                raise ValueError("At least one of those transactions is already linked.")
+            connection.execute(
+                """
+                INSERT INTO transfer_pairs
+                    (outgoing_account_id, outgoing_transaction_id, incoming_account_id, incoming_transaction_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (*outgoing, *incoming),
+            )
+
+    def unlink_transfer(self, outgoing: TransactionRef, incoming: TransactionRef) -> None:
+        with self._session(write=True) as connection:
+            removed = connection.execute(
+                """
+                DELETE FROM transfer_pairs WHERE outgoing_account_id = ? AND outgoing_transaction_id = ?
+                    AND incoming_account_id = ? AND incoming_transaction_id = ?
+                """,
+                (*outgoing, *incoming),
+            ).rowcount
+            if not removed:
+                raise ValueError("The selected transfer is no longer linked.")
 
     def monthly_summary(self, month: str) -> MonthlySummary:
         bounds = _month_bounds(month)
-        with closing(self._connect()) as connection:
+        with self._session() as connection:
             rows = connection.execute(
-                "SELECT amount_cents FROM transactions WHERE date >= ? AND date <= ?",
+                f"SELECT amount_cents FROM transactions AS t WHERE t.date BETWEEN ? AND ? AND NOT {_IS_TRANSFER}",
                 bounds,
             ).fetchall()
         # Python integers avoid SQLite SUM's signed 64-bit aggregate overflow.
@@ -481,24 +588,41 @@ class BudgetDatabase:
 
     def spending_by_category(self, month: str) -> dict[str, int]:
         bounds = _month_bounds(month)
-        with closing(self._connect()) as connection:
+        with self._session() as connection:
             rows = connection.execute(
-                """
-                SELECT category, amount_cents FROM transactions
-                WHERE date >= ? AND date <= ? AND amount_cents < 0
+                f"""
+                SELECT category, amount_cents, {_IS_TRANSFER} AS is_transfer FROM transactions AS t
+                WHERE t.date BETWEEN ? AND ? AND t.amount_cents < 0
                 """,
                 bounds,
             ).fetchall()
-        spending: dict[str, int] = {}
-        for row in rows:
-            category = row["category"]
-            spending[category] = spending.get(category, 0) - row["amount_cents"]
+        spending = {category: expense_total(expenses) for category, expenses in expenses_by_category(rows).items()}
         return dict(sorted(spending.items(), key=lambda item: (-item[1], item[0])))
+
+    def spending_comparison(
+        self, month: str, today: date, *, financial_account_id: str | None = None,
+    ) -> SpendingComparison:
+        """Compare spending and keep its contributing ledger rows from one snapshot."""
+        start, _ = _month_bounds(month)
+        current, previous = comparison_periods(date.fromisoformat(start), today)
+        condition = "t.date BETWEEN ? AND ?"
+        account = ()
+        if financial_account_id is not None:
+            condition += " AND t.financial_account_id = ?"
+            account = (financial_account_id,)
+
+        with self._session() as connection:
+            current_rows, previous_rows = [
+                self._ledger_rows(connection, condition, (period.start.isoformat(), period.end.isoformat(), *account))
+                if period is not None else []
+                for period in (current, previous)
+            ]
+        return compare_spending(current, previous, current_rows, previous_rows)
 
     def list_budget_limits(self, month: str) -> dict[str, int]:
         """Return saved category limits in cents for one month."""
         _month_bounds(month)
-        with closing(self._connect()) as connection:
+        with self._session() as connection:
             rows = connection.execute(
                 """
                 SELECT category, limit_cents FROM category_budgets
@@ -515,12 +639,12 @@ class BudgetDatabase:
         if limit_cents <= 0:
             raise ValueError("The spending limit must be greater than zero.")
 
-        with closing(self._connect()) as connection:
+        with self._session(write=True) as connection:
             connection.execute(
-                """
+                f"""
                 INSERT INTO category_budgets (month, category, limit_cents)
                 VALUES (?, ?, ?)
-                ON CONFLICT (month, category)
+                ON CONFLICT ({self._conflict_scope}month, category)
                 DO UPDATE SET limit_cents = excluded.limit_cents
                 """,
                 (month, category, limit_cents),
@@ -529,38 +653,89 @@ class BudgetDatabase:
     def remove_budget_limit(self, month: str, category: str) -> None:
         """Remove one category's limit for one month, if present."""
         _validate_budget_key(month, category)
-        with closing(self._connect()) as connection:
+        with self._session(write=True) as connection:
             connection.execute(
                 "DELETE FROM category_budgets WHERE month = ? AND category = ?",
                 (month, category),
             )
 
-    def update_categories(self, changes: dict[str, str]) -> None:
-        """Validate all edits, then save the category batch atomically."""
+    def list_category_rules(self) -> dict[str, str]:
+        """Return this workspace's saved exact-description rules."""
+        with self._session() as connection:
+            return self._category_rules(connection)
+
+    def _category_rules(self, connection) -> dict[str, str]:
+        rows = connection.execute(
+            "SELECT normalized_description, category FROM category_rules ORDER BY normalized_description"
+        ).fetchall()
+        return {row["normalized_description"]: row["category"] for row in rows}
+
+    def remove_category_rule(self, description: str) -> None:
+        normalized = normalize_description(description)
+        with self._session(write=True) as connection:
+            connection.execute(
+                "DELETE FROM category_rules WHERE description_key = ? AND normalized_description = ?",
+                (_category_rule_key(normalized), normalized),
+            )
+
+    def update_categories(
+        self, changes: dict[str | TransactionRef, str], *, remember_rule: bool = False, only_uncategorized: bool = False,
+    ) -> None:
+        """Save category edits and an optional single-row rule in one transaction."""
         for category in changes.values():
             if category not in CATEGORIES:
                 raise ValueError(f"Unknown category: {category!r}")
+        if remember_rule and (len(changes) != 1 or UNCATEGORIZED in changes.values()):
+            raise ValueError("To save a rule, assign a category to one transaction at a time.")
         if not changes:
             return
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            for transaction_id in changes:
-                exists = connection.execute(
-                    "SELECT 1 FROM transactions WHERE transaction_id = ?",
-                    (transaction_id,),
-                ).fetchone()
-                if exists is None:
-                    raise ValueError(f"Unknown transaction ID: {transaction_id!r}")
-            connection.executemany(
-                "UPDATE transactions SET category = ? WHERE transaction_id = ?",
-                [(category, transaction_id) for transaction_id, category in changes.items()],
-            )
 
-    def _recurring_charges(self, connection: sqlite3.Connection) -> list[RecurringCharge]:
+        keyed_changes = {_ref(transaction): category for transaction, category in changes.items()}
+        with self._session(write=True) as connection:
+            rule = None
+            for ref, category in keyed_changes.items():
+                row = connection.execute(
+                    f"""
+                    SELECT description, category, {_IS_TRANSFER} AS is_transfer FROM transactions AS t
+                    WHERE t.financial_account_id = ? AND t.transaction_id = ?
+                    """,
+                    ref,
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"Unknown transaction ID: {ref.transaction_id!r}")
+                if row["is_transfer"]:
+                    raise ValueError("Unlink the transfer before changing its category.")
+                if only_uncategorized and row["category"] != UNCATEGORIZED:
+                    raise ValueError("A selected transaction has already been categorized. Review the remaining rows.")
+                if remember_rule:
+                    description = normalize_description(row["description"])
+                    if not description:
+                        raise ValueError("A category rule requires a transaction description.")
+                    rule = (_category_rule_key(description), description, category)
+
+            connection.executemany(
+                "UPDATE transactions SET category = ? WHERE financial_account_id = ? AND transaction_id = ?",
+                [(category, *ref) for ref, category in keyed_changes.items()],
+            )
+            if rule is not None:
+                saved = connection.execute(
+                    f"""
+                    INSERT INTO category_rules (description_key, normalized_description, category)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT ({self._conflict_scope}description_key)
+                    DO UPDATE SET category = excluded.category
+                    WHERE category_rules.normalized_description = excluded.normalized_description
+                    """,
+                    rule,
+                )
+                if saved.rowcount != 1:
+                    raise ValueError("Could not save a category rule for that description.")
+
+    def _recurring_charges(self, connection) -> list[RecurringCharge]:
         rows = connection.execute(
-            """
+            f"""
             SELECT transaction_id, date, description, amount_cents
-            FROM transactions WHERE amount_cents < 0
+            FROM transactions AS t WHERE t.amount_cents < 0 AND NOT {_IS_TRANSFER}
             """
         ).fetchall()
         decisions = {
@@ -581,7 +756,7 @@ class BudgetDatabase:
 
     def list_recurring_charges(self) -> list[RecurringCharge]:
         """Detect using all expenses, then overlay any saved review decisions."""
-        with closing(self._connect()) as connection:
+        with self._session() as connection:
             return self._recurring_charges(connection)
 
     def set_recurring_decision(
@@ -597,8 +772,7 @@ class BudgetDatabase:
             or amount_cents >= 0
         ):
             raise ValueError("A recurring charge needs a description and negative integer cents.")
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._session(write=True) as connection:
             if not any(
                 charge.normalized_description == normalized_description
                 and charge.amount_cents == amount_cents
@@ -606,11 +780,11 @@ class BudgetDatabase:
             ):
                 raise ValueError("This recurring charge is no longer eligible for review.")
             connection.execute(
-                """
+                f"""
                 INSERT INTO recurring_decisions
                     (normalized_description, amount_cents, decision)
                 VALUES (?, ?, ?)
-                ON CONFLICT (normalized_description, amount_cents)
+                ON CONFLICT ({self._conflict_scope}normalized_description, amount_cents)
                 DO UPDATE SET decision = excluded.decision
                 """,
                 (normalized_description, amount_cents, decision),
@@ -623,3 +797,127 @@ class BudgetDatabase:
             for charge in self.list_recurring_charges()
             if charge.decision == "confirmed"
         )
+
+    def bill_settings(self) -> tuple[list[ManualBill], dict[tuple[str, int], BillOverride]]:
+        """Load both sets of forecast settings from the current workspace."""
+        with self._session() as connection:
+            manual = connection.execute(
+                "SELECT bill_id, name, amount_cents, due_date, frequency FROM manual_bills ORDER BY name, bill_id"
+            ).fetchall()
+            overrides = connection.execute(
+                """
+                SELECT normalized_description, observed_amount_cents, due_date, observed_charge_date, amount_cents
+                FROM bill_overrides
+                """
+            ).fetchall()
+        bills = [ManualBill(**dict(row, due_date=date.fromisoformat(row["due_date"]))) for row in manual]
+        by_charge = {
+            (row["normalized_description"], row["observed_amount_cents"]): BillOverride(
+                date.fromisoformat(row["due_date"]) if row["due_date"] is not None else None,
+                date.fromisoformat(row["observed_charge_date"]) if row["observed_charge_date"] is not None else None,
+                row["amount_cents"],
+            )
+            for row in overrides
+        }
+        return bills, by_charge
+
+    def save_manual_bill(
+        self, name: str, amount_usd: str, due_date: date | None, frequency: str, *, bill_id: str | None = None,
+    ) -> str:
+        name = name.strip()
+        if not name:
+            raise ValueError("Enter a bill name.")
+        if type(due_date) is not date:
+            raise ValueError("Choose a bill due date.")
+        if frequency not in BILL_FREQUENCIES:
+            raise ValueError("Choose One-time or Monthly.")
+        amount = _bill_cents(amount_usd)
+        values = (name, amount, due_date.isoformat(), frequency)
+        with self._session(write=True) as connection:
+            if bill_id is None:
+                bill_id = uuid4().hex
+                connection.execute(
+                    "INSERT INTO manual_bills (name, amount_cents, due_date, frequency, bill_id) VALUES (?, ?, ?, ?, ?)",
+                    (*values, bill_id),
+                )
+            else:
+                changed = connection.execute(
+                    """
+                    UPDATE manual_bills SET name = ?, amount_cents = ?, due_date = ?, frequency = ?
+                    WHERE bill_id = ?
+                    """,
+                    (*values, bill_id),
+                ).rowcount
+                if not changed:
+                    raise ValueError("That bill no longer exists.")
+        return bill_id
+
+    def remove_manual_bill(self, bill_id: str) -> None:
+        with self._session(write=True) as connection:
+            removed = connection.execute("DELETE FROM manual_bills WHERE bill_id = ?", (bill_id,)).rowcount
+            if not removed:
+                raise ValueError("That bill no longer exists.")
+
+    def save_bill_override(
+        self, charge: RecurringCharge, *, due_date: date | None = None, amount_usd: str | None = None,
+    ) -> None:
+        """Save one override for the confirmed series. Empty fields restore the estimate."""
+        if due_date is not None and type(due_date) is not date:
+            raise ValueError("Choose a bill due date.")
+        cents = _bill_cents(amount_usd) if amount_usd is not None else None
+        key = charge_key(charge)
+        with self._session(write=True) as connection:
+            if due_date is None and cents is None:
+                connection.execute(
+                    "DELETE FROM bill_overrides WHERE normalized_description = ? AND observed_amount_cents = ?", key,
+                )
+                return
+
+            current = next(
+                (item for item in self._recurring_charges(connection)
+                 if charge_key(item) == key and item.decision == "confirmed"),
+                None,
+            )
+            if current is None:
+                raise ValueError("This bill is no longer a confirmed recurring charge.")
+            if due_date is not None and current.last_charge_date != charge.last_charge_date:
+                raise ValueError("Charge history changed this estimate. Review the due date and try again.")
+
+            connection.execute(
+                f"""
+                INSERT INTO bill_overrides
+                    (normalized_description, observed_amount_cents, due_date, observed_charge_date, amount_cents)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT ({self._conflict_scope}normalized_description, observed_amount_cents)
+                DO UPDATE SET due_date = excluded.due_date, observed_charge_date = excluded.observed_charge_date,
+                              amount_cents = excluded.amount_cents
+                """,
+                (
+                    *key, due_date.isoformat() if due_date is not None else None,
+                    current.last_charge_date if due_date is not None else None, cents,
+                ),
+            )
+
+
+class BudgetDatabase(BudgetStore):
+    """A local SQLite file; connections are closed after every operation."""
+
+    def __init__(self, path: str | Path):
+        if str(path) == ":memory:":
+            raise ValueError("Use a file path so data persists between connections.")
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as connection:
+            initialize_sqlite(connection)
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
+
+    @contextmanager
+    def _session(self, *, write: bool = False):
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield connection

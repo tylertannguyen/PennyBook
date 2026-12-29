@@ -441,3 +441,74 @@ def test_budget_writes_require_a_valid_month_and_category(db, month, category):
     with pytest.raises(ValueError):
         db.remove_budget_limit(month, category)
     assert db.list_budget_limits("2026-12") == {}
+
+
+def test_category_rule_uses_exact_normalized_description_for_new_transactions(db):
+    original = csv(
+        "first,2026-11-01,  Corner  Market  ,-5.00",
+        "older,2026-10-01,corner market,-4.00",
+    )
+    db.import_csv(original)
+    db.update_categories({"first": "Groceries"}, remember_rule=True)
+    reopened = BudgetDatabase(db.path)
+    assert reopened.list_category_rules() == {"corner market": "Groceries"}
+
+    incoming = csv(
+        "match,2026-12-02, CORNER\tMarket ,-3.00",
+        "different,2026-12-03,Corner Market ONLINE,-2.00",
+    )
+    preview = reopened.preview_csv(incoming)
+    assert [row.proposed_category for row in preview] == ["Groceries", "Uncategorized"]
+    assert reopened.import_csv(incoming, expected_preview=preview) == ImportResult(2, 0)
+    assert reopened.import_csv(original) == ImportResult(0, 2)
+    assert reopened.list_transactions("2026-10")[0]["category"] == "Uncategorized"
+    assert reopened.list_transactions("2026-11")[0]["category"] == "Groceries"
+
+    reopened.update_categories({"first": "Dining"}, remember_rule=True)
+    assert reopened.list_category_rules() == {"corner market": "Dining"}
+    assert reopened.preview_csv(csv("next,2026-12-04,Corner Market,-1.00"))[0].proposed_category == "Dining"
+    reopened.remove_category_rule("  CORNER   market ")
+    reopened = BudgetDatabase(db.path)
+    assert reopened.list_category_rules() == {}
+    assert reopened.spending_by_category("2026-12") == {"Groceries": 300, "Uncategorized": 200}
+    assert reopened.preview_csv(csv("next,2026-12-04,Corner Market,-1.00"))[0].proposed_category == "Uncategorized"
+
+
+def test_category_rules_revalidate_preview_and_preserve_duplicate_and_undo_behavior(db):
+    original = csv("original,2026-12-01,Museum,-15.00")
+    overlap = csv(
+        "original,2026-12-01,Museum,-15.00",
+        "repeat,2026-12-01, MUSEUM ,-15.00",
+        "fresh,2026-12-02,museum,-17.50",
+    )
+    db.import_csv(original)
+    stale_preview = db.preview_csv(overlap)
+    db.update_categories({"original": "Entertainment"}, remember_rule=True)
+    with pytest.raises(ImportPreviewChangedError, match="category rules changed"):
+        db.import_csv(overlap, expected_preview=stale_preview)
+    assert len(db.list_import_batches()) == 1
+
+    preview = db.preview_csv(overlap)
+    assert [item.status for item in preview] == ["same_id", "possible_duplicate", "new"]
+    assert [item.proposed_category for item in preview[1:]] == ["Entertainment", "Entertainment"]
+    assert db.import_csv(overlap, expected_preview=preview, skip_duplicate_rows={3}) == ImportResult(1, 2)
+    batch = db.preview_import_undo()
+    assert db.undo_import(batch.batch.batch_id, expected_count=1) == 1
+    assert db.list_category_rules() == {"museum": "Entertainment"}
+    assert db.spending_by_category("2026-12") == {"Entertainment": 1500}
+    assert db.import_csv(overlap) == ImportResult(2, 1)
+    assert db.spending_by_category("2026-12") == {"Entertainment": 4750}
+
+
+def test_bulk_review_is_atomic_and_does_not_remember_rules(db):
+    db.import_csv(csv("a,2025-12-01,Food,-11.25", "b,2026-01-01,Coffee,-4.50"))
+    assert [row["transaction_id"] for row in db.list_uncategorized_transactions()] == ["b", "a"]
+    with pytest.raises(ValueError, match="one transaction"):
+        db.update_categories({"a": "Dining", "b": "Dining"}, remember_rule=True)
+    assert len(db.list_uncategorized_transactions()) == 2
+
+    db.update_categories({"a": "Groceries"})
+    with pytest.raises(ValueError, match="already been categorized"):
+        db.update_categories({"b": "Dining", "a": "Dining"}, only_uncategorized=True)
+    assert [row["transaction_id"] for row in db.list_uncategorized_transactions()] == ["b"]
+    assert db.list_category_rules() == {}

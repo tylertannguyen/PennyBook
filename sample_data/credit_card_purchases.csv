@@ -1,0 +1,4 @@
+transaction_id,date,description,amount
+statement-01,2026-12-05,Neighborhood groceries,-70.00
+statement-02,2026-12-09,Book shop,-55.00
+statement-03,2026-12-13,Payment received,125.00

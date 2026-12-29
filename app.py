@@ -3,26 +3,54 @@
 import json
 import os
 import sqlite3
+from base64 import b64encode
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from html import escape
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import streamlit as st
 
-from budget.database import CATEGORIES, BudgetDatabase, ImportConflictError, ImportUndoBlockedError, ImportUndoPreview
+from budget.bills import BILL_FREQUENCIES, BillOverride, ManualBill, charge_key, upcoming_bills
+from budget.database import (
+    ACCOUNT_TYPES,
+    CATEGORIES,
+    DEFAULT_ACCOUNT_ID,
+    UNCATEGORIZED,
+    BudgetDatabase,
+    BudgetStorageError,
+    BudgetStore,
+    FinancialAccount,
+    ImportConflictError,
+    ImportUndoBlockedError,
+    ImportUndoPreview,
+    TransactionRef,
+)
 from budget.importer import DATE_FORMATS, CsvMapping, ImportValidationError, read_csv_columns
 from budget.receipt_ocr import ReceiptOCRError, extract_receipt_text
 from budget.receipt_text import parse_receipt_text
 from budget.receipts import ReceiptFields, validate_receipt_image
 from budget.recurring import RecurringCharge
+from budget.transfers import TransferPair
 
 
 APP_DIR = Path(__file__).resolve().parent
 SAMPLE_PATH = APP_DIR / "sample_data" / "transactions.csv"
 BANK_SAMPLE_PATH = APP_DIR / "sample_data" / "bank_statement.csv"
+CHECKING_SAMPLE_PATH = APP_DIR / "sample_data" / "checking_payments.csv"
+CARD_SAMPLE_PATH = APP_DIR / "sample_data" / "credit_card_purchases.csv"
 RECURRING_SAMPLE_PATH = APP_DIR / "sample_data" / "recurring_transactions.csv"
+RULE_SAMPLE_PATH = APP_DIR / "sample_data" / "category_rule_followup.csv"
+PORTFOLIO_SAMPLE_PATH = APP_DIR / "sample_data" / "portfolio_demo.csv"
+RECEIPT_SAMPLE_PATH = APP_DIR / "sample_data" / "market_receipt.png"
+NEEDS_REVIEW = "Needs Review"
+TRANSFER_STATUS = "Transfer"
+RULE_OPTION = "Use this category for future matches"
+RULE_HELP = "Matches the original description after ignoring case and extra whitespace."
 
 
 def usd(cents: int, *, signed: bool = False) -> str:
@@ -41,7 +69,7 @@ def details(record: dict) -> str:
 
 
 def transaction_label(record: dict) -> str:
-    return f"{details(record)} · ID {record['transaction_id']}"
+    return f"{details(record)} · {record['financial_account_name']} · ID {record['transaction_id']}"
 
 
 def reset_category_editor() -> None:
@@ -70,7 +98,7 @@ def show_import_error(error: Exception) -> None:
         st.error(f"Import could not be completed. {error}")
 
 
-def render_csv_preview(db: BudgetDatabase, data: bytes, filename: str | None) -> None:
+def render_csv_preview(db: BudgetStore, data: bytes, filename: str | None, financial_account_id: str) -> None:
     try:
         headers = read_csv_columns(data)
     except ImportValidationError as error:
@@ -111,7 +139,7 @@ def render_csv_preview(db: BudgetDatabase, data: bytes, filename: str | None) ->
         date_column, description_column, amount_column,
         transaction_id=id_column, date_format=date_format, reverse_signs=reverse_signs,
     )
-    context = (file_hash, filename, mapping)
+    context = (file_hash, filename, mapping, financial_account_id)
     previous_context, preview = st.session_state.get("csv_preview", (None, None))
     if previous_context != context:
         st.session_state.pop("csv_preview", None)
@@ -120,8 +148,8 @@ def render_csv_preview(db: BudgetDatabase, data: bytes, filename: str | None) ->
     if st.button("Preview import", type="primary"):
         st.session_state.pop("csv_preview", None)
         try:
-            preview = db.preview_csv(data, mapping)
-        except (ImportValidationError, ImportConflictError, sqlite3.Error) as error:
+            preview = db.preview_csv(data, mapping, financial_account_id=financial_account_id)
+        except (ImportValidationError, ImportConflictError, sqlite3.Error, BudgetStorageError) as error:
             show_import_error(error)
             return
         st.session_state["csv_preview_revision"] = st.session_state.get("csv_preview_revision", 0) + 1
@@ -141,6 +169,7 @@ def render_csv_preview(db: BudgetDatabase, data: bytes, filename: str | None) ->
             "Date": item.transaction.date,
             "Description": item.transaction.description,
             "Amount (USD)": usd(item.transaction.amount_cents),
+            "Proposed category": item.proposed_category if item.status != "same_id" else "—",
             "Import status": statuses[item.status],
         } for item in preview],
         hide_index=True, width="stretch",
@@ -164,8 +193,9 @@ def render_csv_preview(db: BudgetDatabase, data: bytes, filename: str | None) ->
         try:
             result = db.import_csv(
                 data, mapping=mapping, skip_duplicate_rows=skipped_rows, expected_preview=preview, filename=filename,
+                financial_account_id=financial_account_id,
             )
-        except (ValueError, sqlite3.Error) as error:
+        except (ValueError, sqlite3.Error, BudgetStorageError) as error:
             st.session_state.pop("csv_preview", None)
             show_import_error(error)
         else:
@@ -177,11 +207,55 @@ def render_csv_preview(db: BudgetDatabase, data: bytes, filename: str | None) ->
             st.rerun()
 
 
-def render_import_panel(db: BudgetDatabase) -> None:
+def render_accounts(db: BudgetStore, accounts: dict[str, FinancialAccount]) -> None:
+    with st.expander("Manage accounts"):
+        if notice := st.session_state.pop("financial_account_notice", None):
+            st.success(notice)
+        st.dataframe(
+            [{"Account": account.name, "Type": ACCOUNT_TYPES[account.kind]} for account in accounts.values()],
+            hide_index=True,
+        )
+        with st.form("create_financial_account", clear_on_submit=True):
+            name = st.text_input("Account name")
+            kind = st.selectbox("Account type", list(ACCOUNT_TYPES), format_func=ACCOUNT_TYPES.__getitem__)
+            create = st.form_submit_button("Create account", type="primary")
+        if create:
+            try:
+                account = db.create_account(name, kind)
+            except (ValueError, sqlite3.Error, BudgetStorageError) as error:
+                st.error(f"Could not create the account. {error}")
+            else:
+                st.session_state["import_account"] = account.financial_account_id
+                st.session_state["financial_account_notice"] = f"Created {account.name}."
+                st.rerun()
+
+
+def render_import_panel(
+    db: BudgetStore, accounts: dict[str, FinancialAccount], *, public_demo: bool = False,
+) -> None:
     with st.container(border=True, key="transactions_import"):
         st.subheader("Import CSV", anchor="import-csv")
         if notice := st.session_state.pop("import_notice", None):
             st.success(notice)
+        if st.session_state.get("import_account") not in accounts:
+            st.session_state["import_account"] = DEFAULT_ACCOUNT_ID
+        financial_account_id = st.selectbox(
+            "Destination account", list(accounts), key="import_account",
+            format_func=lambda key: accounts[key].name,
+        )
+        if public_demo:
+            samples = {path.name: path for path in (
+                BANK_SAMPLE_PATH, RECURRING_SAMPLE_PATH, SAMPLE_PATH, RULE_SAMPLE_PATH,
+                CHECKING_SAMPLE_PATH, CARD_SAMPLE_PATH,
+            )}
+            filename = st.selectbox("Sample statement", list(samples), index=None)
+            if filename is None:
+                st.session_state.pop("csv_preview", None)
+                st.button("Preview import", disabled=True)
+            else:
+                render_csv_preview(db, samples[filename].read_bytes(), filename, financial_account_id)
+            return
+
         upload_column, help_column = st.columns([3, 2])
         with upload_column:
             uploaded = st.file_uploader("Transactions CSV", type=["csv"], key="csv_upload")
@@ -190,6 +264,9 @@ def render_import_panel(db: BudgetDatabase) -> None:
                 ("Download sample CSV", SAMPLE_PATH, "sample_transactions.csv"),
                 ("Download bank sample CSV", BANK_SAMPLE_PATH, "bank_statement.csv"),
                 ("Download recurring sample CSV", RECURRING_SAMPLE_PATH, "recurring_transactions.csv"),
+                ("Download category rule follow-up CSV", RULE_SAMPLE_PATH, RULE_SAMPLE_PATH.name),
+                ("Download transfer demo checking CSV", CHECKING_SAMPLE_PATH, CHECKING_SAMPLE_PATH.name),
+                ("Download transfer demo credit card CSV", CARD_SAMPLE_PATH, CARD_SAMPLE_PATH.name),
             ):
                 st.download_button(label, data=path.read_bytes(), file_name=filename, mime="text/csv")
             st.write(
@@ -201,7 +278,7 @@ def render_import_panel(db: BudgetDatabase) -> None:
             st.session_state.pop("csv_preview", None)
             st.button("Preview import", disabled=True)
         else:
-            render_csv_preview(db, uploaded.getvalue(), getattr(uploaded, "name", None))
+            render_csv_preview(db, uploaded.getvalue(), getattr(uploaded, "name", None), financial_account_id)
 
 
 def show_import_undo_receipts(transactions: list[dict]) -> None:
@@ -210,7 +287,7 @@ def show_import_undo_receipts(transactions: list[dict]) -> None:
         st.text(transaction_label(transaction))
 
 
-def render_import_undo(db: BudgetDatabase, preview: ImportUndoPreview) -> None:
+def render_import_undo(db: BudgetStore, preview: ImportUndoPreview) -> None:
     batch = preview.batch
     count = preview.transaction_count
     target = (batch.batch_id, count)
@@ -224,9 +301,9 @@ def render_import_undo(db: BudgetDatabase, preview: ImportUndoPreview) -> None:
             st.rerun()
         return
 
-    st.text(batch.filename)
+    st.text(f"{batch.filename} · {batch.financial_account_name}")
     unit = "transaction" if count == 1 else "transactions"
-    st.warning(f"Undo will remove {count:,} {unit} from this import.")
+    st.warning(f"Undo will remove {count:,} {unit} from this import. Any linked transfers will be unlinked.")
     if preview.protected_transactions:
         show_import_undo_receipts(preview.protected_transactions)
 
@@ -242,7 +319,7 @@ def render_import_undo(db: BudgetDatabase, preview: ImportUndoPreview) -> None:
             removed = db.undo_import(batch.batch_id, expected_count=count)
         except ImportUndoBlockedError as error:
             show_import_undo_receipts(error.transactions)
-        except (ValueError, sqlite3.Error) as error:
+        except (ValueError, sqlite3.Error, BudgetStorageError) as error:
             st.error(f"Import could not be undone. {error}")
         else:
             st.session_state.pop("import_undo_target", None)
@@ -252,7 +329,7 @@ def render_import_undo(db: BudgetDatabase, preview: ImportUndoPreview) -> None:
             st.rerun()
 
 
-def render_import_history(db: BudgetDatabase) -> None:
+def render_import_history(db: BudgetStore) -> None:
     with st.container(border=True, key="transactions_history"):
         st.subheader("Import History")
         if notice := st.session_state.pop("import_undo_notice", None):
@@ -275,6 +352,7 @@ def render_import_history(db: BudgetDatabase) -> None:
             entries.append(
                 '<li class="import-history-row">'
                 f'<div class="import-history-file"><strong>{escape(batch.filename)}</strong>'
+                f'<span class="import-history-account">{escape(batch.financial_account_name)}</span>'
                 f'<time datetime="{batch.imported_at.replace(" ", "T")}Z">{batch.imported_at} UTC</time></div>'
                 f'<span>{batch.rows_added:,} added · {batch.rows_skipped:,} skipped</span>'
                 f'<span class="import-history-status">{status}</span></li>'
@@ -314,7 +392,7 @@ def render_receipt_ocr(image: bytes, upload_key: str) -> None:
 
 
 def render_receipt_matches(
-    db: BudgetDatabase, fields: ReceiptFields, image: bytes, upload_key: str, revision: int,
+    db: BudgetStore, fields: ReceiptFields, image: bytes, upload_key: str, revision: int,
 ) -> None:
     matches = db.receipt_candidates(fields)
     if not matches:
@@ -324,16 +402,19 @@ def render_receipt_matches(
         )
         return
 
-    names = Counter((item["date"], item["description"]) for item in matches)
+    names = Counter((item["financial_account_id"], item["date"], item["description"]) for item in matches)
     rows = []
     for item in matches:
         description = item["description"]
-        if names[item["date"], description] > 1:
+        if names[item["financial_account_id"], item["date"], description] > 1:
             description = f"{description} · ID {item['transaction_id']}"
-        rows.append({"Date": item["date"], "Description": description, "Amount": usd(item["amount_cents"])})
+        rows.append({
+            "Date": item["date"], "Description": description,
+            "Account": item["financial_account_name"], "Amount": usd(item["amount_cents"]),
+        })
 
     # Row selection is positional, so reset it when the ordered candidates change.
-    candidate_ids = json.dumps([item["transaction_id"] for item in matches]).encode("utf-8")
+    candidate_ids = json.dumps([TransactionRef.from_row(item) for item in matches]).encode("utf-8")
     match_key = f"{upload_key}_{fields.purchase_date}_{fields.total_cents}_{sha256(candidate_ids).hexdigest()}"
     st.caption("Select the expense that matches this receipt.")
     # Give descriptions enough room to wrap when the list narrows.
@@ -342,6 +423,7 @@ def render_receipt_matches(
         column_config={
             "Date": st.column_config.TextColumn(width=84),
             "Description": st.column_config.TextColumn(width=98),
+            "Account": st.column_config.TextColumn(width=96),
             "Amount": st.column_config.TextColumn(width=max(76, 16 + 8 * len(rows[0]["Amount"])), alignment="right"),
         },
         key=f"{match_key}_expense", on_select="rerun", selection_mode="single-row",
@@ -351,14 +433,16 @@ def render_receipt_matches(
         st.text(f"Attach to {transaction_label(selected)}")
     attach = st.button("Attach receipt", type="primary", disabled=selected is None, key=f"{match_key}_attach")
     if attach and selected is not None:
-        transaction_id = selected["transaction_id"]
+        ref = TransactionRef.from_row(selected)
         try:
-            added = db.attach_receipt(transaction_id, fields, image)
-        except (ValueError, sqlite3.Error) as error:
+            added = db.attach_receipt(ref, fields, image)
+        except (ValueError, sqlite3.Error, BudgetStorageError) as error:
             st.error(f"Could not attach the receipt. {error}")
         else:
             month = selected["date"][:7]
-            st.session_state[f"transaction_detail_{month}"] = transaction_id
+            st.session_state[f"transaction_detail_{month}"] = ref
+            if st.session_state.get("transaction_account") not in (None, ref.financial_account_id):
+                st.session_state["transaction_account"] = ref.financial_account_id
             message = "Receipt attached." if added else "This image is already attached to the selected expense."
             st.session_state["receipt_notice"] = f"{message} See Transaction details for {month_label(month)}."
             st.session_state["receipt_notice_transaction"] = transaction_label(selected)
@@ -366,7 +450,16 @@ def render_receipt_matches(
             st.rerun()
 
 
-def render_receipt_matching(db: BudgetDatabase) -> None:
+def private_receipt_url(image: bytes) -> str:
+    # Send bytes through the authenticated session instead of Streamlit's shared /media endpoint.
+    image_type = "png" if image.startswith(b"\x89PNG\r\n\x1a\n") else "jpeg"
+    return f"data:image/{image_type};base64,{b64encode(image).decode('ascii')}"
+
+
+def render_receipt_matching(
+    db: BudgetStore, *, mode: Literal["local", "demo", "account"] = "local",
+) -> None:
+    public_demo = mode == "demo"
     with st.container(key="receipts"):
         st.html(APP_DIR / "receipts.css")
         st.header("Receipts")
@@ -377,14 +470,19 @@ def render_receipt_matching(db: BudgetDatabase) -> None:
 
         revision = st.session_state.get("receipt_upload_revision", 0)
         with st.container(border=True, key="receipt_upload"):
-            st.subheader("Upload")
-            uploaded = st.file_uploader(
-                "Receipt image", type=["jpg", "jpeg", "png"], key=f"receipt_upload_{revision}",
-                help="Upload a JPG or PNG up to 10 MB and 25 megapixels.",
-            )
-            if uploaded is None:
-                return
-            image = uploaded.getvalue()
+            st.subheader("Sample receipt" if public_demo else "Upload")
+            if public_demo:
+                if not st.checkbox("Use sample Market receipt", key=f"sample_receipt_{revision}"):
+                    return
+                image = RECEIPT_SAMPLE_PATH.read_bytes()
+            else:
+                uploaded = st.file_uploader(
+                    "Receipt image", type=["jpg", "jpeg", "png"], key=f"receipt_upload_{revision}",
+                    help="Upload a JPG or PNG up to 10 MB and 25 megapixels.",
+                )
+                if uploaded is None:
+                    return
+                image = uploaded.getvalue()
             try:
                 validate_receipt_image(image)
             except ValueError as error:
@@ -395,15 +493,22 @@ def render_receipt_matching(db: BudgetDatabase) -> None:
         with st.container(border=True, key="receipt_review"):
             st.subheader("Review details")
             preview, controls = st.columns([2, 3])
-            preview.image(image, caption="Receipt preview", width="stretch")
+            preview_image = private_receipt_url(image) if mode == "account" else image
+            preview.image(preview_image, caption="Receipt preview", width="stretch")
             with controls:
-                render_receipt_ocr(image, upload_key)
-                merchant = st.text_input("Merchant", key=f"{upload_key}_merchant")
-                purchase_date = st.date_input(
-                    "Purchase date", value=None, min_value=date.min, max_value=date.max,
-                    format="YYYY-MM-DD", key=f"{upload_key}_date",
+                if mode == "local":
+                    render_receipt_ocr(image, upload_key)
+                merchant = st.text_input(
+                    "Merchant", value="Market" if public_demo else "", key=f"{upload_key}_merchant",
                 )
-                total = st.text_input("Receipt total (USD)", placeholder="92.47", key=f"{upload_key}_total")
+                purchase_date = st.date_input(
+                    "Purchase date", value=date(2026, 12, 5) if public_demo else None,
+                    min_value=date.min, max_value=date.max, format="YYYY-MM-DD", key=f"{upload_key}_date",
+                )
+                total = st.text_input(
+                    "Receipt total (USD)", value="92.47" if public_demo else "",
+                    placeholder="92.47", key=f"{upload_key}_total",
+                )
 
         with st.container(border=True, key="receipt_match"):
             st.subheader("Match transaction")
@@ -418,8 +523,10 @@ def render_receipt_matching(db: BudgetDatabase) -> None:
             render_receipt_matches(db, fields, image, upload_key, revision)
 
 
-def render_transaction_details(db: BudgetDatabase, month: str, transactions: list[dict]) -> None:
-    by_id = {row["transaction_id"]: row for row in transactions}
+def render_transaction_details(
+    db: BudgetStore, month: str, transactions: list[dict], *, personal: bool = False,
+) -> None:
+    by_id = {TransactionRef.from_row(row): row for row in transactions}
     key = f"transaction_detail_{month}"
     previous = st.session_state.get(key)
     if previous is not None and previous not in by_id:
@@ -433,7 +540,8 @@ def render_transaction_details(db: BudgetDatabase, month: str, transactions: lis
         if selected is None:
             return
         transaction = by_id[selected]
-        st.text(f"{transaction_label(transaction)} · {transaction['category']}")
+        status = TRANSFER_STATUS if transaction["is_transfer"] else transaction["category"]
+        st.text(f"{transaction_label(transaction)} · {status}")
         if notice := st.session_state.pop("receipt_remove_notice", None):
             st.success(notice)
 
@@ -444,30 +552,127 @@ def render_transaction_details(db: BudgetDatabase, month: str, transactions: lis
         for attachment in attachments:
             with st.container(border=True):
                 st.text(f"{attachment.merchant} · {attachment.purchase_date} · {usd(-transaction['amount_cents'])}")
-                st.image(attachment.image, width=320)
+                image = private_receipt_url(attachment.image) if personal else attachment.image
+                st.image(image, width=320)
                 if st.button("Remove receipt", key=f"remove_receipt_{selected}_{attachment.image_hash}"):
                     db.remove_receipt(selected, attachment.image_hash)
                     st.session_state["receipt_remove_notice"] = "Receipt removed."
                     st.rerun()
 
 
-def clear_transaction_filters() -> None:
+def clear_transaction_filters(category: str = "All categories") -> None:
     st.session_state["transaction_search"] = ""
-    st.session_state["transaction_category"] = "All categories"
+    st.session_state["transaction_category"] = category
+    st.session_state["transaction_account"] = None
+    st.session_state["review_all_months"] = False
     reset_category_editor()
 
 
-def render_ledger(db: BudgetDatabase, month: str | None, transactions: list[dict]) -> None:
-    st.header("Transactions")
+def open_review_inbox() -> None:
+    clear_transaction_filters(NEEDS_REVIEW)
+    st.session_state["focus_review_inbox"] = True
+
+
+def save_categories(
+    db: BudgetStore, changes: dict[TransactionRef, str], *, remember_rule: bool, review_only: bool = False,
+) -> None:
+    try:
+        db.update_categories(changes, remember_rule=remember_rule, only_uncategorized=review_only)
+    except (ValueError, sqlite3.Error, BudgetStorageError) as exc:
+        st.error(f"Categories could not be saved. {exc}")
+    else:
+        reset_category_editor()
+        count = len(changes)
+        notice = f"Saved {count} categor{'y' if count == 1 else 'ies'}."
+        if remember_rule:
+            st.session_state.pop("csv_preview", None)
+            notice += " Category rule saved."
+        st.session_state["category_notice"] = notice
+        st.rerun()
+
+
+def render_review_rows(db: BudgetStore, matching: list[dict], rows: list[dict], columns: dict, key: str) -> None:
+    selection = st.dataframe(
+        rows, key=key, hide_index=True, width="stretch", row_height=34,
+        column_config=columns, on_select="rerun", selection_mode="multi-row",
+    ).selection.rows
+    selected = [matching[index] for index in selection if 0 <= index < len(matching)]
+    if not selected:
+        st.caption("Select one or more transactions to apply a category.")
+        return
+
+    # A rule checkbox belongs to the current selection and never carries over.
+    selection_key = sha256(json.dumps([TransactionRef.from_row(row) for row in selected]).encode()).hexdigest()
+    with st.form(f"{key}_{selection_key}", border=False):
+        st.caption(f"{len(selected)} selected")
+        category = st.selectbox(
+            "Category to apply", [category for category in CATEGORIES if category != UNCATEGORIZED], index=None,
+        )
+        remember = len(selected) == 1 and st.checkbox(RULE_OPTION, help=RULE_HELP)
+        apply_clicked = st.form_submit_button("Apply category", type="primary")
+    if apply_clicked:
+        if category is None:
+            st.error("Choose a category to apply.")
+            return
+        changes = {TransactionRef.from_row(row): category for row in selected}
+        save_categories(db, changes, remember_rule=remember, review_only=True)
+
+
+def ledger_table_data(transactions: list[dict]) -> tuple[list[dict], dict]:
+    rows = [{
+        "Date": item["date"],
+        "Description": item["description"],
+        "Account": item["financial_account_name"],
+        "Category": item["category"],
+        "Amount": usd(item["amount_cents"], signed=True),
+    } for item in transactions]
+    amount_width = max(112, 24 + 9 * max(len(row["Amount"]) for row in rows))
+    columns = {
+        "Date": st.column_config.TextColumn(width=112),
+        "Description": st.column_config.TextColumn(width=232),
+        "Account": st.column_config.TextColumn(width=136),
+        "Category": st.column_config.SelectboxColumn(options=list(CATEGORIES), width=144, required=True),
+        "Amount": st.column_config.TextColumn(alignment="right", width=amount_width),
+    }
+    if any(item["is_transfer"] for item in transactions):
+        for row, item in zip(rows, transactions):
+            row["Status"] = TRANSFER_STATUS if item["is_transfer"] else ""
+        columns["Status"] = st.column_config.TextColumn(width=100)
+    return rows, columns
+
+
+def render_ledger(
+    db: BudgetStore, month: str | None, transactions: list[dict], accounts: dict[str, FinancialAccount],
+) -> None:
+    st.header("Transactions", anchor="transactions")
+    if st.session_state.pop("focus_review_inbox", False):
+        # Scroll within the current Streamlit session so a demo keeps its workspace.
+        st.html(
+            """<script>
+            requestAnimationFrame(() => {
+                const heading = document.getElementById("transactions");
+                if (heading) {
+                    heading.setAttribute("tabindex", "-1");
+                    heading.scrollIntoView({block: "start"});
+                    heading.focus({preventScroll: true});
+                }
+            });
+            </script>""",
+            unsafe_allow_javascript=True,
+        )
     with st.container(key="transactions_toolbar"):
-        if transactions:
-            search, category, actions = st.columns([2, 1, 1], vertical_alignment="bottom")
+        if month is not None:
+            search, category_control, account_control, actions = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
             query = search.text_input(
                 "Search descriptions", key="transaction_search", on_change=reset_category_editor,
             ).strip().casefold()
-            selected_category = category.selectbox(
-                "Category filter", ("All categories", *CATEGORIES),
+            selected_category = category_control.selectbox(
+                "Category filter", ("All categories", NEEDS_REVIEW, TRANSFER_STATUS, *CATEGORIES),
                 key="transaction_category", on_change=reset_category_editor,
+            )
+            account_filter = account_control.selectbox(
+                "Account filter", [None, *accounts], key="transaction_account", on_change=reset_category_editor,
+                format_func=lambda key: "All accounts" if key is None else accounts[key].name,
             )
         else:
             actions = st.container()
@@ -476,65 +681,167 @@ def render_ledger(db: BudgetDatabase, month: str | None, transactions: list[dict
     if month is None:
         st.info("No transactions yet. Import a CSV to start your ledger.")
         return
-    if not transactions:
-        st.info(f"No transactions in {month_label(month)}. Choose another month in Overview or import a CSV.")
-        return
     if notice := st.session_state.pop("category_notice", None):
         st.success(notice)
 
+    reviewing = selected_category == NEEDS_REVIEW
+    all_months = reviewing and st.checkbox(
+        "Include all months", key="review_all_months", on_change=reset_category_editor,
+    )
+    period = "All months" if all_months else month_label(month)
+    visible_transactions = db.list_uncategorized_transactions() if all_months else transactions
+    if not visible_transactions and not reviewing:
+        st.info(f"No transactions in {period}. Choose another month in Overview or import a CSV.")
+        return
+
+    category = UNCATEGORIZED if reviewing else selected_category
     matching = [
-        item for item in transactions
+        item for item in visible_transactions
         if query in item["description"].casefold()
-        and (selected_category == "All categories" or item["category"] == selected_category)
+        and (account_filter is None or item["financial_account_id"] == account_filter)
+        and (category == "All categories" or (
+            TRANSFER_STATUS if item["is_transfer"] else item["category"]
+        ) == category)
     ]
     if not matching:
-        st.info(f"No transactions match these filters in {month_label(month)}.")
+        if reviewing and not query:
+            st.info(f"No transactions need review · {period}.")
+        else:
+            st.info(f"No transactions match these filters in {period}.")
         st.button("Clear filters", on_click=clear_transaction_filters)
         return
 
-    rows = [{
-        "Date": item["date"],
-        "Description": item["description"],
-        "Category": item["category"],
-        "Amount": usd(item["amount_cents"], signed=True),
-    } for item in matching]
-    amount_width = max(112, 24 + 9 * max(len(row["Amount"]) for row in rows))
-    editor_key = f"transactions_{month}_{st.session_state.get('editor_revision', 0)}"
+    rows, columns = ledger_table_data(matching)
+    read_only = [name for name in columns if name != "Category"]
+
+    revision = st.session_state.get("editor_revision", 0)
+    row_key = sha256(json.dumps(matching, sort_keys=True).encode()).hexdigest()
     with st.container(border=True, key="transactions_ledger"):
-        count_label = str(len(transactions)) if len(matching) == len(transactions) else f"{len(matching)} of {len(transactions)}"
-        st.caption(f"{count_label} transactions · {month_label(month)}")
+        count = len(matching)
+        if reviewing:
+            phrase = "transaction needs" if count == 1 else "transactions need"
+            st.caption(f"{count:,} {phrase} review · {period}")
+        else:
+            count_label = str(count) if count == len(transactions) else f"{count} of {len(transactions)}"
+            st.caption(f"{count_label} transactions · {period}")
         st.html('<p class="ledger-scroll-hint">Scroll for more columns.</p>')
+        if reviewing:
+            render_review_rows(db, matching, rows, columns, f"review_{month}_{revision}_{row_key}")
+            return
+
+        editor_key = f"transactions_{month}_{revision}_{row_key}"
         with st.form("category_form", border=False):
             edited = st.data_editor(
                 rows, key=editor_key, hide_index=True, width="stretch", num_rows="fixed", row_height=34,
-                disabled=["Date", "Description", "Amount"],
-                column_config={
-                    "Date": st.column_config.TextColumn(width=112),
-                    "Description": st.column_config.TextColumn(width=232),
-                    "Category": st.column_config.SelectboxColumn(options=list(CATEGORIES), width=144, required=True),
-                    "Amount": st.column_config.TextColumn(alignment="right", width=amount_width),
-                },
+                disabled=read_only, column_config=columns,
+            )
+            remember = st.checkbox(
+                RULE_OPTION, key=f"{editor_key}_remember",
+                help=f"{RULE_HELP} Available when saving a category for one transaction.",
             )
             save_clicked = st.form_submit_button("Save categories", type="primary")
 
         if save_clicked:
             changes = {
-                original["transaction_id"]: changed["Category"]
+                TransactionRef.from_row(original): changed["Category"]
                 for original, changed in zip(matching, edited)
                 if original["category"] != changed["Category"]
             }
+            save_categories(db, changes, remember_rule=remember)
+
+
+def render_category_rules(db: BudgetStore) -> None:
+    with st.expander("Saved category rules"):
+        if notice := st.session_state.pop("category_rule_notice", None):
+            st.success(notice)
+        rules = db.list_category_rules()
+        if not rules:
+            st.caption("No category rules saved.")
+            return
+
+        rule_key = sha256(json.dumps(rules).encode()).hexdigest()
+        selection = st.dataframe(
+            [{"Matched description": description, "Category": category} for description, category in rules.items()],
+            key=f"category_rules_{rule_key}", hide_index=True, on_select="rerun", selection_mode="single-row",
+        ).selection.rows
+        selected = list(rules)[selection[0]] if selection and 0 <= selection[0] < len(rules) else None
+        if st.button("Remove selected rule", disabled=selected is None) and selected is not None:
             try:
-                db.update_categories(changes)
-            except (ValueError, sqlite3.Error) as exc:
-                st.error(f"Categories could not be saved. {exc}")
+                db.remove_category_rule(selected)
+            except (ValueError, sqlite3.Error, BudgetStorageError) as exc:
+                st.error(f"Category rule could not be removed. {exc}")
             else:
-                reset_category_editor()
-                count = len(changes)
-                st.session_state["category_notice"] = f"Saved {count} categor{'y' if count == 1 else 'ies'}."
+                st.session_state.pop("csv_preview", None)
+                st.session_state["category_rule_notice"] = "Category rule removed."
                 st.rerun()
 
 
-def render_category_budgets(db: BudgetDatabase, month: str, spending: dict[str, int]) -> None:
+def transfer_label(pair: TransferPair) -> str:
+    return (
+        f"{pair.outgoing['financial_account_name']} · {details(pair.outgoing)} → "
+        f"{pair.incoming['financial_account_name']} · {details(pair.incoming)}"
+    )
+
+
+def render_transfer_choices(db: BudgetStore, pairs: list[TransferPair], month: str, *, confirming: bool) -> None:
+    choices = {
+        (TransactionRef.from_row(pair.outgoing), TransactionRef.from_row(pair.incoming)): pair
+        for pair in pairs
+    }
+    options_key = sha256(json.dumps(list(choices)).encode()).hexdigest()
+    key = f"transfer_{'suggested' if confirming else 'linked'}_{month}_{options_key}"
+    selected = st.selectbox(
+        "Suggested transfer" if confirming else "Linked transfer",
+        list(choices), format_func=lambda refs: transfer_label(choices[refs]), index=None, key=key,
+    )
+    if selected is not None:
+        pair = choices[selected]
+        outgoing, incoming = st.columns(2)
+        for column, heading, row in (
+            (outgoing, "Money out", pair.outgoing),
+            (incoming, "Money in", pair.incoming),
+        ):
+            column.caption(heading)
+            column.text(f"{row['financial_account_name']} · {details(row)}")
+
+    action = "Confirm transfer" if confirming else "Unlink transfer"
+    selection_key = sha256(json.dumps(selected).encode()).hexdigest()
+    if st.button(action, disabled=selected is None, key=f"{key}_{selection_key}_save") and selected is not None:
+        try:
+            if confirming:
+                db.confirm_transfer(*selected)
+            else:
+                db.unlink_transfer(*selected)
+        except (ValueError, sqlite3.Error, BudgetStorageError) as error:
+            st.error(f"Could not update the transfer. {error}")
+        else:
+            st.session_state["transfer_notice"] = "Transfer confirmed." if confirming else "Transfer unlinked."
+            reset_category_editor()
+            st.rerun()
+
+
+def render_transfers(db: BudgetStore, month: str) -> None:
+    suggested, linked = db.transfer_review(month)
+    with st.expander("Transfers", expanded=bool(suggested or linked)):
+        if notice := st.session_state.pop("transfer_notice", None):
+            st.success(notice)
+        if suggested:
+            st.caption("Matches use opposite amounts in different accounts with dates within three days.")
+            counts = Counter(
+                TransactionRef.from_row(row)
+                for pair in suggested for row in (pair.outgoing, pair.incoming)
+            )
+            if max(counts.values()) > 1:
+                st.info("Some entries have several possible matches. Check both rows before confirming a pair.")
+            render_transfer_choices(db, suggested, month, confirming=True)
+        else:
+            st.caption("No transfer suggestions for this month.")
+
+        if linked:
+            render_transfer_choices(db, linked, month, confirming=False)
+
+
+def render_category_budgets(db: BudgetStore, month: str, spending: dict[str, int]) -> None:
     period = month_label(month)
     st.subheader("Budget progress")
     if notice := st.session_state.pop("budget_notice", None):
@@ -585,7 +892,7 @@ def render_category_budgets(db: BudgetDatabase, month: str, spending: dict[str, 
                 db.set_budget_limit(month, category, limit_usd.strip())
             else:
                 db.remove_budget_limit(month, category)
-        except (ValueError, sqlite3.Error) as exc:
+        except (ValueError, sqlite3.Error, BudgetStorageError) as exc:
             st.error(f"Could not update the spending limit. {exc}")
         else:
             action = "Saved" if save_clicked else "Removed"
@@ -632,7 +939,80 @@ def render_category_spending(spending: dict[str, int], has_transactions: bool) -
     )
 
 
-def render_overview(db: BudgetDatabase, demo_data: bool) -> tuple[str | None, list[dict]]:
+def render_period_expenses(label: str, expenses: list[dict], subtotal: int, has_transactions: bool) -> None:
+    if not has_transactions:
+        st.markdown(f"**{label}**")
+        st.caption("No transactions for the selected account filter.")
+        return
+
+    st.markdown(f"**{label}** · Subtotal **{usd(subtotal)}**")
+    if expenses:
+        rows, columns = ledger_table_data(expenses)
+        st.dataframe(
+            rows, hide_index=True, width="stretch", row_height=34, column_config=columns,
+            column_order=("Date", "Description", "Account", "Amount"),
+        )
+    else:
+        st.caption("No spending in this category.")
+
+
+def render_spending_comparison(db: BudgetStore, month: str, accounts: dict[str, FinancialAccount]) -> None:
+    account_filter = st.session_state.get("transaction_account")
+    account = accounts.get(account_filter)
+    report = db.spending_comparison(month, workspace_today(), financial_account_id=account_filter if account else None)
+    previous = report.previous
+
+    with st.container(border=True, key="overview_comparison"):
+        st.subheader("Month-over-Month Spending")
+        st.html(
+            f'<p class="overview-comparison-account">Account filter · {escape(account.name if account else "All accounts")}'
+            ' · <a href="#transactions">Change account filter</a></p>'
+        )
+        st.caption(f"**This Period** · {report.current.start} to {report.current.end}")
+        previous_dates = f"{previous.start} to {previous.end}" if previous else "No earlier calendar month"
+        st.caption(f"**Previous Period** · {previous_dates}")
+        if not report.current_has_transactions:
+            st.info("No transactions in this period for the selected account filter.")
+        if not report.previous_has_transactions:
+            st.info("No transactions in the previous period for the selected account filter.")
+        if not report.categories:
+            if report.current_has_transactions or report.previous_has_transactions:
+                st.caption("No spending in either period.")
+            return
+
+        rows = []
+        for category in report.categories:
+            row = {
+                "Category": category.category,
+                "This Period": usd(category.current_cents) if report.current_has_transactions else "—",
+                "Previous Period": usd(category.previous_cents) if report.previous_has_transactions else "—",
+            }
+            if category.change_cents is not None:
+                row["Dollar Change"] = usd(category.change_cents, signed=True)
+            rows.append(row)
+        columns = {label: st.column_config.TextColumn(alignment="right") for label in rows[0] if label != "Category"}
+        identity = sha256(json.dumps([month, account_filter, [row["Category"] for row in rows]]).encode()).hexdigest()
+
+        st.caption("Select a category to see its transactions.")
+        selected = st.dataframe(
+            rows, hide_index=True, width="stretch", row_height=34, column_config=columns,
+            key=f"spending_comparison_{identity}", on_select="rerun", selection_mode="single-row",
+        ).selection.rows
+        if selected and 0 <= selected[0] < len(report.categories):
+            category = report.categories[selected[0]]
+            with st.container(key="overview_comparison_details"):
+                st.markdown(f"#### {category.category} transactions")
+                render_period_expenses(
+                    "This Period", category.current_expenses, category.current_cents, report.current_has_transactions,
+                )
+                render_period_expenses(
+                    "Previous Period", category.previous_expenses, category.previous_cents, report.previous_has_transactions,
+                )
+
+
+def render_overview(
+    db: BudgetStore, demo_data: bool, accounts: dict[str, FinancialAccount], *, personal: bool = False,
+) -> tuple[str | None, list[dict]]:
     st.html(APP_DIR / "overview.css")
     months = db.list_months()
     with st.container(key="overview_heading"):
@@ -650,7 +1030,12 @@ def render_overview(db: BudgetDatabase, demo_data: bool) -> tuple[str | None, li
 
     if not months:
         st.info("Your budget starts here. Import a CSV to see your spending and limits.")
-        st.html('<a class="overview-import" href="#import-csv">Import CSV</a>')
+        if personal:
+            with st.container(horizontal=True):
+                st.html('<a class="overview-import" href="#import-csv">Import a bank statement</a>')
+                st.html('<a class="overview-skip" href="#recurring-charges">Skip setup</a>')
+        else:
+            st.html('<a class="overview-import" href="#import-csv">Import CSV</a>')
         return None, []
 
     summary = db.monthly_summary(selected_month)
@@ -661,6 +1046,8 @@ def render_overview(db: BudgetDatabase, demo_data: bool) -> tuple[str | None, li
         net.metric("Net cash flow", usd(summary.net_cents))
 
     transactions = db.list_transactions(selected_month)
+    review_count = sum(row["category"] == UNCATEGORIZED and not row["is_transfer"] for row in transactions)
+    st.button(f"{NEEDS_REVIEW} · {review_count:,}", on_click=open_review_inbox)
     by_category = db.spending_by_category(selected_month)
     with st.container(key="overview_panels"):
         chart, budgets = st.columns([1.1, 1])
@@ -668,6 +1055,7 @@ def render_overview(db: BudgetDatabase, demo_data: bool) -> tuple[str | None, li
             render_category_spending(by_category, bool(transactions))
         with budgets, st.container(border=True, key="overview_budgets"):
             render_category_budgets(db, selected_month, by_category)
+    render_spending_comparison(db, selected_month, accounts)
     return selected_month, transactions
 
 
@@ -684,16 +1072,16 @@ def render_confirmed_ledger(charges: list[RecurringCharge]) -> None:
     )
 
 
-def save_recurring_decision(db: BudgetDatabase, charge: RecurringCharge, decision: str) -> None:
+def save_recurring_decision(db: BudgetStore, charge: RecurringCharge, decision: str) -> None:
     try:
         db.set_recurring_decision(charge.normalized_description, charge.amount_cents, decision)
-    except (ValueError, sqlite3.Error) as exc:
+    except (ValueError, sqlite3.Error, BudgetStorageError) as exc:
         st.session_state["recurring_error"] = f"Decision could not be saved. {exc}"
     else:
         st.session_state["recurring_notice"] = f"Recurring charge {decision}."
 
 
-def render_recurring_reviews(db: BudgetDatabase, charges: list[RecurringCharge]) -> None:
+def render_recurring_reviews(db: BudgetStore, charges: list[RecurringCharge]) -> None:
     for index, charge in enumerate(charges):
         if index:
             st.divider()
@@ -720,22 +1108,161 @@ def render_recurring_reviews(db: BudgetDatabase, charges: list[RecurringCharge])
             )
 
 
-def render_recurring_charges(db: BudgetDatabase, *, has_history: bool) -> None:
+def workspace_today() -> date:
+    timezone = st.context.timezone
+    if timezone:
+        try:
+            return datetime.now(ZoneInfo(timezone)).date()
+        except (ValueError, ZoneInfoNotFoundError):
+            pass
+    return date.today()
+
+
+def render_manual_bill_form(db: BudgetStore, today: date, bill: ManualBill | None = None) -> None:
+    amount_value = usd(bill.amount_cents).removeprefix("$").replace(",", "") if bill else ""
+    key = f"edit_bill_{bill.bill_id}" if bill else "add_manual_bill"
+    frequencies = list(BILL_FREQUENCIES)
+    with st.form(key, border=False, clear_on_submit=bill is None):
+        name = st.text_input("Bill name", value=bill.name if bill else "", key=f"{key}_name")
+        amount = st.text_input("Bill amount (USD)", value=amount_value, placeholder="25.00", key=f"{key}_amount")
+        due_date = st.date_input(
+            "Due date", value=bill.due_date if bill else today, min_value=date.min, max_value=date.max,
+            format="YYYY-MM-DD", key=f"{key}_date",
+        )
+        frequency = st.selectbox(
+            "Frequency", frequencies, index=frequencies.index(bill.frequency) if bill else 0,
+            format_func=BILL_FREQUENCIES.__getitem__, key=f"{key}_frequency",
+        )
+        save = st.form_submit_button("Save bill", type="primary")
+        remove = bill is not None and st.form_submit_button("Remove bill")
+    if not save and not remove:
+        return
+    try:
+        if remove and bill is not None:
+            db.remove_manual_bill(bill.bill_id)
+        else:
+            db.save_manual_bill(name, amount, due_date, frequency, bill_id=bill.bill_id if bill else None)
+    except (ValueError, sqlite3.Error, BudgetStorageError) as error:
+        st.error(f"Could not update the bill. {error}")
+    else:
+        st.session_state["upcoming_bill_notice"] = "Bill removed." if remove else "Bill saved."
+        st.rerun()
+
+
+def render_estimate_override(
+    db: BudgetStore, charge: RecurringCharge, override: BillOverride | None,
+) -> None:
+    key = sha256(json.dumps([*charge_key(charge), charge.last_charge_date]).encode()).hexdigest()
+    active_date = (
+        override.due_date if override and override.observed_charge_date == date.fromisoformat(charge.last_charge_date)
+        else None
+    )
+    active_amount = (
+        usd(override.amount_cents).removeprefix("$").replace(",", "")
+        if override and override.amount_cents is not None else ""
+    )
+    with st.form(f"estimate_override_{key}", border=False):
+        due_date = st.date_input(
+            "Next due date override", value=active_date, min_value=date.min, max_value=date.max,
+            format="YYYY-MM-DD", help="Leave blank to use the estimate. A new observed charge resets this date.",
+        )
+        amount = st.text_input(
+            "Amount override (USD)", value=active_amount, placeholder=usd(-charge.amount_cents),
+            help="Leave blank to use the observed amount.",
+        )
+        save = st.form_submit_button("Save override", type="primary")
+        reset = st.form_submit_button("Reset estimate", disabled=override is None)
+    if not save and not reset:
+        return
+    try:
+        db.save_bill_override(
+            charge, due_date=None if reset else due_date, amount_usd=None if reset else amount.strip() or None,
+        )
+    except (ValueError, sqlite3.Error, BudgetStorageError) as error:
+        st.error(f"Could not update the estimate. {error}")
+    else:
+        st.session_state["upcoming_bill_notice"] = "Estimate reset." if reset else "Estimate updated."
+        st.rerun()
+
+
+def render_upcoming_bills(db: BudgetStore, confirmed: list[RecurringCharge]) -> None:
+    today = workspace_today()
+    manual, overrides = db.bill_settings()
+    forecast = upcoming_bills(today, manual, confirmed, overrides)
+    with st.container(border=True, key="upcoming_bills"):
+        st.subheader("Upcoming Bills")
+        if notice := st.session_state.pop("upcoming_bill_notice", None):
+            st.success(notice)
+        st.metric("Total due in the next 30 days", usd(sum(bill.amount_cents for bill in forecast)))
+        if not forecast:
+            st.caption("No bills due in the next 30 days")
+        else:
+            rows = "".join(
+                f"<tr><td>{escape(bill.name)}</td><td>{bill.due_date.isoformat()}</td>"
+                f"<td>{usd(bill.amount_cents)}</td><td>{bill.source}</td></tr>"
+                for bill in forecast
+            )
+            st.html(
+                '<table class="recurring-ledger bills-ledger" aria-label="Upcoming bills">'
+                '<thead><tr><th scope="col">Name</th><th scope="col">Due date</th>'
+                '<th scope="col">Amount</th><th scope="col">Source</th></tr></thead>'
+                f"<tbody>{rows}</tbody></table>"
+            )
+
+        with st.container(horizontal=True):
+            with st.popover("Add bill", type="primary"):
+                render_manual_bill_form(db, today)
+
+            if manual:
+                with st.popover("Manage manual bills"):
+                    bills = {bill.bill_id: bill for bill in manual}
+                    labels = {
+                        bill.bill_id: f"{bill.name} · {bill.due_date} · {usd(bill.amount_cents)}"
+                        f" · {BILL_FREQUENCIES[bill.frequency]}"
+                        for bill in manual
+                    }
+                    counts = Counter(labels.values())
+                    for key, label in labels.items():
+                        if counts[label] > 1:
+                            labels[key] = f"{label} · {key}"
+                    if st.session_state.get("bill_to_manage") not in bills:
+                        st.session_state.pop("bill_to_manage", None)
+                    selected = st.selectbox(
+                        "Manual bill", list(bills), index=None, format_func=labels.__getitem__, key="bill_to_manage",
+                    )
+                    if selected is not None:
+                        render_manual_bill_form(db, today, bills[selected])
+
+            if confirmed:
+                with st.popover("Edit estimated bill"):
+                    charges = {charge_key(charge): charge for charge in confirmed}
+                    selected = st.selectbox(
+                        "Detected bill", list(charges), index=None,
+                        format_func=lambda key: f"{charges[key].description} · {usd(-key[1])}",
+                    )
+                    if selected is not None:
+                        render_estimate_override(db, charges[selected], overrides.get(selected))
+
+
+def render_recurring_charges(db: BudgetStore, *, has_history: bool) -> None:
     with st.container(key="recurring_charges"):
         st.html(APP_DIR / "recurring.css")
         st.header("Recurring Charges")
         charges = db.list_recurring_charges()
         confirmed = [charge for charge in charges if charge.decision == "confirmed"]
         with st.container(border=True, key="recurring_confirmed"):
-            st.metric("Confirmed recurring charges", usd(db.confirmed_recurring_total()))
+            st.metric("Confirmed recurring charges", usd(sum(-charge.amount_cents for charge in confirmed)))
             st.caption("Estimated monthly total across all imported history.")
             if not has_history:
                 st.info("No transaction history yet. Import a CSV to look for recurring charges.")
-                return
-            if confirmed:
+            elif confirmed:
                 render_confirmed_ledger(confirmed)
             else:
                 st.caption("No confirmed recurring charges yet.")
+
+        render_upcoming_bills(db, confirmed)
+        if not has_history:
+            return
 
         if notice := st.session_state.pop("recurring_notice", None):
             st.success(notice)
@@ -760,35 +1287,68 @@ def render_recurring_charges(db: BudgetDatabase, *, has_history: bool) -> None:
                 render_recurring_reviews(db, reviewed)
 
 
+def public_demo_database() -> BudgetDatabase:
+    # The directory handle lives as long as the Streamlit session that owns it.
+    if "public_demo_directory" not in st.session_state:
+        directory = TemporaryDirectory(prefix="pennybook-demo-")
+        try:
+            db = BudgetDatabase(Path(directory.name) / "budget.sqlite3")
+            db.import_csv(PORTFOLIO_SAMPLE_PATH.read_bytes(), filename=PORTFOLIO_SAMPLE_PATH.name)
+        except Exception:
+            directory.cleanup()
+            raise
+        st.session_state["public_demo_directory"] = directory
+        return db
+    return BudgetDatabase(Path(st.session_state["public_demo_directory"].name) / "budget.sqlite3")
+
+
 def main() -> None:
     st.set_page_config(page_title="Pennybook · Local budget", page_icon="💵", layout="wide")
-
     default_db_path = APP_DIR / "data" / "budget.sqlite3"
     db_path = Path(os.environ.get("BUDGET_DB_PATH", str(default_db_path)))
     demo_data = os.environ.get("BUDGET_DEMO") == "1" and db_path.resolve() != default_db_path.resolve()
     try:
         db = BudgetDatabase(db_path)
     except (OSError, sqlite3.Error) as exc:
-        st.error(f"Could not open the local database: {exc}")
-        st.stop()
+        st.error(f"Could not open the budget database: {exc}")
+        return
+    render_workspace(db, demo_data=demo_data)
 
+
+def render_workspace(
+    db: BudgetStore, *, mode: Literal["local", "demo", "account"] = "local", demo_data: bool = False,
+) -> None:
+    personal = mode == "account"
+    public_demo = mode == "demo"
     overview = st.container(key="overview")
     try:
+        accounts = {account.financial_account_id: account for account in db.list_accounts()}
         with st.container(key="transactions"):
             st.html(APP_DIR / "transactions.css")
             ledger = st.container()
-            render_import_panel(db)
+            render_accounts(db, accounts)
+            render_import_panel(db, accounts, public_demo=public_demo)
             render_import_history(db)
 
-        render_receipt_matching(db)
+        render_receipt_matching(db, mode=mode)
         # Process imports and undo before registering the month and ledger widgets.
         with overview:
-            selected_month, transactions = render_overview(db, demo_data)
+            selected_month, transactions = render_overview(db, demo_data or public_demo, accounts, personal=personal)
         with ledger:
-            render_ledger(db, selected_month, transactions)
-            if transactions and selected_month is not None:
-                render_transaction_details(db, selected_month, transactions)
+            render_ledger(db, selected_month, transactions, accounts)
+            if selected_month is not None:
+                account_filter = st.session_state.get("transaction_account")
+                account_rows = [
+                    row for row in transactions if account_filter in (None, row["financial_account_id"])
+                ]
+                if account_rows:
+                    render_transaction_details(db, selected_month, account_rows, personal=personal)
+                if len(accounts) > 1:
+                    render_transfers(db, selected_month)
+            render_category_rules(db)
         render_recurring_charges(db, has_history=selected_month is not None)
+    except BudgetStorageError as exc:
+        st.error(str(exc))
     except sqlite3.Error as exc:
         st.error(f"Could not read the local budget: {exc}")
 

@@ -2,7 +2,7 @@
 
 import streamlit as st
 
-from app import APP_DIR, public_demo_database, render_workspace
+from app import public_demo_database, render_workspace, render_workspace_styles
 from budget.database import BudgetStorageError
 
 
@@ -30,18 +30,10 @@ def enter_workspace(scope: tuple[str, ...]) -> None:
         st.session_state["workspace_scope"] = scope
 
 
-def workspace_navigation() -> None:
-    st.sidebar.html(
-        '<nav class="workspace-navigation" aria-label="Budget views">'
-        '<a href="#overview">Overview</a> · <a href="#transactions">Transactions</a><br>'
-        '<a href="#recurring-charges">Recurring Charges</a> · <a href="#receipts">Receipts</a></nav>'
-    )
-
-
 def render_landing(*, sign_in_available: bool) -> None:
-    with st.container(key="overview"):
-        st.html(APP_DIR / "overview.css")
-        with st.container(key="overview_heading"):
+    render_workspace_styles()
+    with st.container(key="landing"):
+        with st.container(key="landing_heading"):
             st.html('<div class="overview-identity">Pennybook</div>')
             st.title("Your budget, month by month")
         st.write("Track spending, set monthly limits, and review recurring charges.")
@@ -79,15 +71,13 @@ def render_account(url: str | None) -> None:
     )
     enter_workspace(("account", issuer, subject) if verified_identity else ("invalid-account",))
 
-    st.sidebar.header("Your account")
+    st.sidebar.caption("Your account")
     display = st.user.get("email") or st.user.get("name")
     st.sidebar.text(display if isinstance(display, str) and display else "Signed in with Google")
     if st.sidebar.button("Sign out"):
         st.session_state.clear()
         st.logout()
         st.stop()
-    workspace_navigation()
-
     if not verified_identity:
         st.error("Google sign-in did not provide a verified issuer and subject. Sign out and try again.")
         return
@@ -120,11 +110,10 @@ def main() -> None:
     if oidc_only and st.user.get("is_logged_in") is True:
         render_account(url)
     elif st.session_state.get("workspace_scope") == ("demo",):
-        st.sidebar.header("Demo data")
+        st.sidebar.caption("Demo data")
         if st.sidebar.button("Back to sign in"):
             enter_workspace(("landing",))
             st.rerun()
-        workspace_navigation()
         st.caption("Public demo with synthetic data. Changes stay in this session and reset in a new session.")
         render_workspace(public_demo_database(), mode="demo")
     else:

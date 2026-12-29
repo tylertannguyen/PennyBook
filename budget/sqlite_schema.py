@@ -139,6 +139,47 @@ _BILLS_SCHEMA = (
 )
 
 
+_GOALS_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS monthly_plans (
+        month TEXT PRIMARY KEY NOT NULL,
+        expected_income_cents INTEGER NOT NULL DEFAULT 0
+            CHECK (typeof(expected_income_cents) = 'integer' AND expected_income_cents >= 0),
+        planned_expenses_cents INTEGER NOT NULL DEFAULT 0
+            CHECK (typeof(planned_expenses_cents) = 'integer' AND planned_expenses_cents >= 0)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS savings_goals (
+        goal_id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+        target_cents INTEGER NOT NULL CHECK (typeof(target_cents) = 'integer' AND target_cents > 0),
+        deadline TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS plan_allocations (
+        allocation_id TEXT PRIMARY KEY NOT NULL,
+        month TEXT NOT NULL REFERENCES monthly_plans (month),
+        name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+        kind TEXT NOT NULL CHECK (kind IN ('savings', 'investing')),
+        amount_cents INTEGER NOT NULL CHECK (typeof(amount_cents) = 'integer' AND amount_cents > 0),
+        goal_id TEXT REFERENCES savings_goals (goal_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS plan_allocations_month ON plan_allocations (month)",
+    """
+    CREATE TABLE IF NOT EXISTS goal_contributions (
+        contribution_id TEXT PRIMARY KEY NOT NULL,
+        goal_id TEXT NOT NULL REFERENCES savings_goals (goal_id),
+        contribution_date TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL CHECK (typeof(amount_cents) = 'integer' AND amount_cents > 0)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS goal_contributions_goal_date ON goal_contributions (goal_id, contribution_date)",
+)
+
+
 def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in connection.execute("SELECT name FROM pragma_table_info(?)", (table,))}
 
@@ -146,11 +187,12 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 def initialize_sqlite(connection: sqlite3.Connection) -> None:
     if not _columns(connection, "transfer_pairs"):
         _initialize_ledger(connection)
-    if not _columns(connection, "bill_overrides"):
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            for statement in _BILLS_SCHEMA:
-                connection.execute(statement)
+    for table, statements in (("bill_overrides", _BILLS_SCHEMA), ("goal_contributions", _GOALS_SCHEMA)):
+        if not _columns(connection, table):
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                for statement in statements:
+                    connection.execute(statement)
 
 
 def _initialize_ledger(connection: sqlite3.Connection) -> None:

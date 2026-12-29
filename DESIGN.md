@@ -2,43 +2,44 @@
 
 ## Direction
 
-Pennybook is a light, modern budgeting website for reviewing spending, setting monthly limits, and checking recurring charges. Put numbers first with flat surfaces, clear headings, and plain language. Keep it browser-only with Streamlit. Local mode uses SQLite, and hosted personal workspaces use PostgreSQL.
-
-Pennybook runs on one Streamlit page. Overview, Transactions, Recurring Charges, and Receipts use the palette below. Reuse existing components and draw on both references for compact tables, readable status, and quiet surfaces. [Actual Budget](https://github.com/actualbudget/actual/blob/master/DESIGN.md) · [Ledger](https://designmd.in/d/ledger)
+Pennybook puts monthly numbers first. Use a quiet sidebar, a consistent page header, and one primary action per view. Keep the layout in Streamlit and navigate to sections on the same page so filters and demo sessions carry through. [Actual Budget](https://github.com/actualbudget/actual/blob/master/DESIGN.md) · [Ledger](https://designmd.in/d/ledger)
 
 ## Visual rules
+
+Set the palette, system sans-serif font, and thin widget, sidebar, and table borders in `.streamlit/config.toml`. Use regular-weight 24 px page titles and a 32 px landing headline. Set body text at 16 px, labels at 15 px, and captions at 14 px. Keep tabular digits for amounts.
+
+Use keyed containers and a 3, 8, 16, and 23 px spacing scale. Use 8 px for related controls, 16 px inside cards, and 23 px between major groups. Primary buttons use the blue fill, 16 px medium-weight text, 8 px corners, and a 48 px minimum height. Secondary buttons use a light outline, 4 px corners, and a 47 px minimum height. Use compact ghost buttons for low-emphasis actions.
 
 | Color | Hex | Use |
 | --- | --- | --- |
 | Canvas | `#F6F8FA` | Page background |
-| Surface | `#FFFFFF` | Tables, charts, and forms |
+| Surface | `#FFFFFF` | Sidebar, cards, and forms |
 | Text | `#17212E` | Headings, labels, and amounts |
-| Border | `#DCE2EA` | Thin dividers and outlines |
-| Action blue | `#2457D6` | Primary actions and selected controls only |
+| Border | `#DCE2EA` | Dividers and outlines |
+| Blue | `#2457D6` | Primary actions, links, and selected controls |
 
-Use Inter or system sans-serif, thin borders, and spacing steps of 8, 16, 24, and 32 px. Use red for errors and over-budget labels, paired with text. Keep ordinary expenses in the default text color.
+Use red with explicit text for errors and shortfalls, such as “$42 over budget.” Keep ordinary expenses in the text color.
+
+Show keyboard focus immediately with a 2 px blue outline and a 2 px offset. Put the ring around the visible control for inputs, checkboxes, and the ledger.
 
 ## Page layouts
 
-- **Hosted landing** offers **Continue with Google** and **Try the demo**. After sign-in, show the account and **Sign out** in the sidebar and open Overview.
-- **Overview** starts with the title and month selector (latest month with data by default), then one strip for **Credits**, **Spending**, and **Net cash flow** separated by thin dividers. Follow with category spending and budget progress. Sort bars by descending spending and label each with its dollar value. Stack the two sections on narrow screens and keep controls visible.
-- **Transactions** centers on the ledger, Pennybook’s signature component. Use compact **Date**, **Description**, **Account**, **Category**, and **Amount** columns with thin row dividers. Label linked transfers in the ledger. Keep amounts signed and right-aligned, with tabular digits where supported and consistent USD formatting. Show spending as a positive magnitude in summaries. Put **Import CSV** by filters, duplicate review and category edits by the ledger, and IDs in transaction details.
-- **Recurring Charges** puts the confirmed monthly estimate first, followed by **Upcoming Bills** with a 30-day total and a compact ledger that identifies each bill as Manual or Estimated. Suggestions have **Confirm** and **Dismiss** actions.
-- **Receipts** places the preview beside editable fields on wide screens and stacks them on narrow screens. Confirm the selected match before attaching.
+- **Overview** pairs the heading with the month selector and **Needs Review**. Use **Import CSV** as the first-run action. Show credits, spending, and net cash flow in one strip, followed by budget progress and a spending chart sorted by amount with USD labels. Stack the panels in that order on narrow screens.
+- **Transactions** puts search, category and account filters, and **Import CSV** above the ledger. Keep **Review uncategorized**, its bulk action, and category edits by the table. Use Date, Description, Account, Category, and Amount. Right-align signed USD amounts, label confirmed transfers, and keep transaction IDs in details.
+- **Goals**, **Recurring Charges**, and **Receipts** stay in the sidebar. Goals show planned amounts and recorded progress. Recurring Charges shows confirmed charges before forecasts and suggestions. Receipts pair the preview with editable details and require match confirmation.
+- Use `cubic-bezier(0.4, 0, 0.2, 1)` for motion. Give control color changes 150 ms, dropdowns and section entrances 240 ms, and the sidebar 320 ms. Fade and raise the incoming Overview or Transactions body 6 px on a view change. Keep the sidebar and header still during navigation. Scrolling, revisiting the active view, filtering, and saving leave the entrance idle.
+- With reduced motion, use a 100 ms opacity-only fade for section entrances and dropdowns. Sidebar movement and control color changes become instant.
 
 ## States and data behavior
 
-- Budget rows read “$250 spent of $300 · $50 left” or “$342 spent of $300 · $42 over budget.” Cap fill at 100% and show the full amount spent. Show “$0 spent” for zero spending.
-- Before the first local import, show **Import CSV**. In an empty personal workspace, offer **Import a bank statement** and **Skip setup** while keeping all views available. Keep the selector above “No transactions this month.” Pair “No budget set” with **Set limit**. Show **Demo data** whenever the dedicated demo database is active.
-- Block invalid imports with CSV row numbers and reasons. Flag possible duplicates for review and let users choose what to skip. Show import counts and saved messages.
-- Explain OCR failures and offer manual entry. When a receipt has no match, ask users to check the date and total.
-
-Keep USD calculations in integer cents. Spending uses expenses, credits include refunds, and net is credits minus spending. Keep confirmed transfers visible in the ledger and exclude both sides from spending, credits, budgets, and recurring suggestions. Limits stay monthly and estimates count only confirmed recurring charges. Preserve import confirmation and deduplicate by transaction ID or file hash and row number within each account. Keep hosted sample data in a separate temporary workspace for each demo session. Local demos use a separate `BUDGET_DB_PATH`.
+- Keep the selected month and account when opening Transactions from a spending breakdown. Apply its category and show the matching ledger rows. Move keyboard focus to the destination heading.
+- Keep amounts in integer cents. Show spending as a positive magnitude in summaries and exclude confirmed transfers. Keep planned amounts and goal contributions separate from actual totals. Give each demo its own workspace.
+- Budget rows say “$250 spent of $300 · $50 left” or “$342 spent of $300 · $42 over budget.” Cap the fill at 100%. Distinguish zero spending, an empty month, and “No budget set.” Offer **Set limit** and keep **Demo data** visible in demos.
+- Keep CSV preview, row errors, duplicate review, and import confirmation. Keep manual receipt entry available when OCR fails and explain a missing match.
 
 ## Review checklist
 
-Review **Overview first** at **1440 px** and **390 px** with `sample_data/transactions.csv` in the demo database. In December, check Groceries within limit (Market, $100 limit), Dining over limit (Dinner, $16.20 limit), Travel at zero (no expenses, $50 limit), and Shopping without a limit (Book shop).
-
-- [ ] The month and all three totals are easy to find, and amounts align.
-- [ ] Status is readable without color, and chart labels are legible.
-- [ ] At 390 px, sections stack, controls fit, and amounts stay readable. Any horizontal scrolling stays inside the transaction table.
+- [ ] At 1440 px and 390 px, check the totals, amount alignment, chart labels, and the ledger’s internal horizontal scroll with synthetic data.
+- [ ] Check budgets within limit, over limit, at zero spending, and without a limit.
+- [ ] Use Tab and Enter to navigate. Check visible focus, month and account carryover, and the category review actions.
+- [ ] Check one 240 ms entrance on a view change, zero entrances on data reruns, and a 100 ms opacity-only fade with reduced motion.

@@ -1,0 +1,229 @@
+:root {
+    --pennybook-space-xs: 3px;
+    --pennybook-space-sm: 8px;
+    --pennybook-space-md: 16px;
+    --pennybook-space-lg: 23px;
+    --pennybook-motion-easing: cubic-bezier(0.4, 0, 0.2, 1);
+    --pennybook-motion-fast: 150ms;
+    --pennybook-motion-standard: 240ms;
+    --pennybook-motion-slow: 320ms;
+    --pennybook-motion-reduced: 100ms;
+    --pennybook-primary-hover: color-mix(in srgb, var(--workspace-action) 84%, black);
+}
+
+:is(.st-key-overview, .st-key-transactions, .st-key-overview_body, .st-key-transactions_body) {
+    min-width: 0;
+    gap: var(--pennybook-space-md);
+    font-variant-numeric: tabular-nums;
+}
+
+:is(.st-key-overview, .st-key-transactions) {
+    gap: var(--pennybook-space-lg);
+}
+
+:is(.st-key-overview_heading, .st-key-transactions_heading) :is(h1, h2) {
+    width: fit-content;
+    padding: 0;
+    line-height: 1.333;
+}
+
+.st-key-landing_heading h1 {
+    font-size: 2rem;
+    line-height: 1.25;
+}
+
+.st-key-landing .overview-identity {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    line-height: 1.38;
+}
+
+:is(.st-key-goals, .st-key-receipts, .st-key-recurring_charges) h2 {
+    line-height: 1.333;
+}
+
+:is(.st-key-overview_body, .st-key-transactions_body) h3 {
+    padding: 0 0 var(--pennybook-space-xs);
+}
+
+.stApp [data-testid="stCaptionContainer"] p {
+    font-size: 0.875rem;
+    line-height: 1.57;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) [data-testid="stWidgetLabel"] p {
+    font-size: 0.9375rem;
+    font-weight: 500;
+    line-height: 1.46;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) button:is(
+    [data-testid="stBaseButton-primary"],
+    [data-testid="stBaseButton-primaryFormSubmit"],
+    [data-testid="stBaseButton-secondary"],
+    [data-testid="stBaseButton-secondaryFormSubmit"],
+    [data-testid="stBaseButton-tertiary"],
+    [data-testid="stPopoverButton"]
+) {
+    font-size: 1rem;
+    font-weight: 500;
+    line-height: 1.5;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) button:is(
+    [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"],
+    [data-testid="stPopoverButton"][kind="primary"]
+) {
+    min-height: 48px;
+    padding: 11px var(--pennybook-space-lg);
+    border-radius: 8px;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) button:is(
+    [data-testid="stBaseButton-secondary"], [data-testid="stBaseButton-secondaryFormSubmit"],
+    [data-testid="stPopoverButton"][kind="secondary"]
+) {
+    min-height: 47px;
+    padding: var(--pennybook-space-sm) var(--pennybook-space-md);
+    border-radius: 4px;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) button:is(
+    [data-testid="stBaseButton-secondary"], [data-testid="stBaseButton-secondaryFormSubmit"],
+    [data-testid="stPopoverButton"][kind="secondary"]
+):enabled:hover {
+    background-color: #F6F8FA;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) button[data-testid="stBaseButton-tertiary"] {
+    min-height: 32px;
+    padding: 0 15px;
+    border-radius: 8px;
+}
+
+@media (max-width: 760px) {
+    :is(.st-key-overview, .st-key-transactions) {
+        gap: var(--pennybook-space-md);
+    }
+
+    :is(.stApp, [data-testid="stPopoverBody"]) button:is(
+        [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"],
+        [data-testid="stPopoverButton"][kind="primary"]
+    ) {
+        padding-inline: var(--pennybook-space-md);
+    }
+}
+
+:is(.st-key-overview_heading, .st-key-transactions_heading),
+:is(.st-key-overview, .st-key-transactions) :is(h1, h2, h3)[id] {
+    scroll-margin-top: 4.5rem;
+}
+
+:is(.st-key-overview, .st-key-transactions, .st-key-workspace_navigation) a {
+    color: var(--workspace-action);
+}
+
+:root :is(.stApp, [data-testid="stPopoverBody"], [data-testid="stSelectboxVirtualDropdown"]) :focus-visible,
+:root :is(
+    [data-testid="stTextInputRootElement"],
+    [data-testid="stDateInputField"],
+    [data-testid="stSelectbox"] [role="group"],
+    [data-testid="stMultiSelect"] [role="group"],
+    [data-testid="stCheckbox"] label,
+    [data-testid="stDataFrame"]
+):has(:focus-visible) {
+    outline: 2px solid var(--workspace-action);
+    outline-offset: 2px;
+}
+
+/* These controls get their ring on the visible frame instead of the clipped input or canvas. */
+:root :is(
+    [data-testid="stTextInputRootElement"],
+    [data-testid="stDateInputField"],
+    [data-testid="stSelectbox"] [role="group"],
+    [data-testid="stMultiSelect"] [role="group"],
+    [data-testid="stCheckbox"] label,
+    [data-testid="stDataFrame"]
+) :focus-visible {
+    outline: none;
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) :is(
+    button[data-testid^="stBaseButton-"], button[data-testid="stPopoverButton"], a[href],
+    [data-testid="stTextInputRootElement"], [data-testid="stDateInputField"]
+) {
+    transition-property: background-color, border-color, color, text-decoration-color;
+    transition-duration: var(--pennybook-motion-fast);
+    transition-timing-function: var(--pennybook-motion-easing);
+}
+
+:is(.stApp, [data-testid="stPopoverBody"]) button:is(
+    [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"],
+    [data-testid="stPopoverButton"][kind="primary"]
+):enabled:hover {
+    background-color: var(--pennybook-primary-hover);
+    border-color: var(--pennybook-primary-hover);
+}
+
+.stApp :is([data-testid="stSidebar"], [data-testid="stSidebarCollapseButton"]) {
+    transition-duration: var(--pennybook-motion-slow);
+    transition-timing-function: var(--pennybook-motion-easing);
+}
+
+[data-testid="stSelectboxVirtualDropdown"] {
+    animation: pennybook-dropdown-in var(--pennybook-motion-standard) var(--pennybook-motion-easing);
+}
+
+@keyframes pennybook-dropdown-in {
+    from { opacity: 0; translate: 0 8px; }
+    to { opacity: 1; translate: 0 0; }
+}
+
+@keyframes pennybook-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root {
+        --pennybook-motion-fast: 0ms;
+        --pennybook-motion-slow: 0ms;
+    }
+
+    [data-testid="stSelectboxVirtualDropdown"] {
+        animation: pennybook-fade-in var(--pennybook-motion-reduced) var(--pennybook-motion-easing);
+    }
+
+    :is([data-testid="stDialog"], [data-testid="stPopoverBody"]) {
+        animation: none;
+        transition: none;
+    }
+}
+
+.st-key-workspace_navigation nav {
+    display: grid;
+    gap: var(--pennybook-space-xs);
+}
+
+.st-key-workspace_navigation nav a {
+    display: block;
+    min-width: 0;
+    padding: var(--pennybook-space-sm) var(--pennybook-space-md);
+    border-inline-start: 2px solid transparent;
+    border-radius: 4px;
+    color: var(--workspace-text);
+    font-size: 0.9375rem;
+    font-weight: 500;
+    line-height: 1.46;
+    text-decoration: none;
+}
+
+.st-key-workspace_navigation nav a:is(:hover, [aria-current="location"]) {
+    background: var(--workspace-surface);
+}
+
+.st-key-workspace_navigation nav a[aria-current="location"] {
+    border-inline-start-color: var(--workspace-action);
+    color: var(--workspace-action);
+    font-weight: 600;
+}

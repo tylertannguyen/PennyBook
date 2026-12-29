@@ -4,33 +4,21 @@
     --recurring-text: #17212E;
     --recurring-border: #DCE2EA;
     --recurring-action: #2457D6;
-    --recurring-font: Inter, system-ui, sans-serif;
     min-width: 0;
-    gap: 16px;
-    padding: 24px;
+    gap: var(--pennybook-space-md);
+    padding: var(--pennybook-space-lg);
     background: var(--recurring-canvas);
     color: var(--recurring-text);
-    font-family: var(--recurring-font);
     font-variant-numeric: tabular-nums;
-}
-
-.st-key-recurring_charges :is(h2, h3, p, button, summary, [data-testid="stMetricValue"]) {
-    font-family: var(--recurring-font);
 }
 
 .st-key-recurring_charges :is(h2, h3) {
     padding: 0;
     color: var(--recurring-text);
-    letter-spacing: -0.025em;
-}
-
-.st-key-recurring_charges h2 {
-    font-size: clamp(1.5rem, 3vw, 2rem);
 }
 
 .st-key-recurring_charges h3 {
-    padding-bottom: 8px;
-    font-size: 1.125rem;
+    padding-bottom: var(--pennybook-space-sm);
 }
 
 .st-key-recurring_charges :is(.st-key-recurring_confirmed, .st-key-recurring_suggestions, .st-key-upcoming_bills, details) {
@@ -40,13 +28,13 @@
 }
 
 .st-key-recurring_charges :is(.st-key-recurring_confirmed, .st-key-recurring_suggestions, .st-key-upcoming_bills) {
-    gap: 8px;
-    padding: 16px;
+    gap: var(--pennybook-space-sm);
+    padding: var(--pennybook-space-md);
 }
 
 :is(.st-key-recurring_confirmed, .st-key-upcoming_bills) [data-testid="stMetricLabel"] p {
     color: var(--recurring-text);
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
 }
 
 :is(.st-key-recurring_confirmed, .st-key-upcoming_bills) [data-testid="stMetricValue"] {
@@ -69,11 +57,11 @@
     border-collapse: collapse;
     table-layout: fixed;
     color: var(--recurring-text);
-    font-size: 0.875rem;
+    font-size: 0.9375rem;
 }
 
 .st-key-recurring_charges .recurring-ledger :is(th, td) {
-    padding: 8px 16px;
+    padding: var(--pennybook-space-sm) var(--pennybook-space-md);
     border: 0;
     border-bottom: 1px solid var(--recurring-border);
     overflow-wrap: anywhere;
@@ -103,7 +91,7 @@
 .st-key-recurring_charges .recurring-match {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 16px;
+    gap: var(--pennybook-space-sm) var(--pennybook-space-md);
     align-items: baseline;
     color: var(--recurring-text);
     overflow-wrap: anywhere;
@@ -131,23 +119,18 @@
     color: var(--recurring-text);
 }
 
-.st-key-recurring_charges :is(button, summary):focus-visible {
-    outline: 2px solid var(--recurring-action);
-    outline-offset: 2px;
-}
-
 .st-key-recurring_charges hr {
-    margin: 8px 0;
+    margin: var(--pennybook-space-sm) 0;
     border-color: var(--recurring-border);
 }
 
 @media (max-width: 760px) {
     .st-key-recurring_charges {
-        padding: 16px;
+        padding: var(--pennybook-space-md);
     }
 
     .st-key-recurring_charges .recurring-ledger :is(th, td) {
-        padding: 8px 4px;
+        padding: var(--pennybook-space-sm) 4px;
         font-size: 0.8125rem;
     }
 
@@ -173,7 +156,7 @@
 
     .st-key-recurring_charges [data-testid="stHorizontalBlock"]:has(.recurring-match) {
         flex-direction: column;
-        gap: 8px;
+        gap: var(--pennybook-space-sm);
     }
 
     .st-key-recurring_charges [data-testid="stHorizontalBlock"]:has(.recurring-match) > [data-testid="stColumn"] {
@@ -183,7 +166,7 @@
 
     .st-key-recurring_charges [data-testid="stHorizontalBlock"] [data-testid="stHorizontalBlock"] {
         flex-wrap: nowrap;
-        gap: 8px;
+        gap: var(--pennybook-space-sm);
     }
 
     .st-key-recurring_charges [data-testid="stHorizontalBlock"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {

@@ -12,6 +12,7 @@ from typing import Literal, NamedTuple
 from uuid import uuid4
 
 from budget.bills import BILL_FREQUENCIES, BillOverride, ManualBill, charge_key
+from budget.goals import ALLOCATION_TYPES, GoalContribution, MonthlyPlan, PlanAllocation, SavingsGoal
 from budget.importer import CsvMapping, Transaction, amount_to_cents, parse_csv
 from budget.receipts import ReceiptAttachment, ReceiptFields, validate_receipt_image
 from budget.recurring import RecurringCharge, detect_recurring_charges, normalize_description
@@ -184,6 +185,17 @@ def _bill_cents(amount_usd: str) -> int:
     amount = amount_to_cents(amount_usd.strip())
     if amount <= 0:
         raise ValueError("Enter a bill amount greater than zero.")
+    return amount
+
+
+def _plan_cents(amount_usd: str, label: str, *, allow_zero: bool = False) -> int:
+    try:
+        amount = amount_to_cents(amount_usd.strip())
+    except ValueError as error:
+        raise ValueError(f"{label} {error}.") from error
+    if amount < (0 if allow_zero else 1):
+        minimum = "zero or more" if allow_zero else "greater than zero"
+        raise ValueError(f"{label} must be {minimum}.")
     return amount
 
 
@@ -658,6 +670,188 @@ class BudgetStore:
                 "DELETE FROM category_budgets WHERE month = ? AND category = ?",
                 (month, category),
             )
+
+    def list_planning_months(self) -> list[str]:
+        with self._session() as connection:
+            rows = connection.execute(
+                "SELECT month FROM monthly_plans UNION SELECT month FROM category_budgets ORDER BY month DESC"
+            ).fetchall()
+        return [row["month"] for row in rows]
+
+    def monthly_plan(self, month: str) -> MonthlyPlan:
+        _month_bounds(month)
+        with self._session() as connection:
+            plan = connection.execute(
+                "SELECT expected_income_cents, planned_expenses_cents FROM monthly_plans WHERE month = ?", (month,),
+            ).fetchone()
+            if plan is None:
+                return MonthlyPlan()
+            allocations = connection.execute(
+                """
+                SELECT allocation_id, name, kind, amount_cents, goal_id FROM plan_allocations
+                WHERE month = ? ORDER BY name, allocation_id
+                """,
+                (month,),
+            ).fetchall()
+        return MonthlyPlan(**dict(plan), allocations=tuple(PlanAllocation(**dict(row)) for row in allocations))
+
+    def save_monthly_plan(self, month: str, expected_income_usd: str, planned_expenses_usd: str) -> None:
+        _month_bounds(month)
+        income = _plan_cents(expected_income_usd, "Expected income", allow_zero=True)
+        expenses = _plan_cents(planned_expenses_usd, "Planned expenses", allow_zero=True)
+        with self._session(write=True) as connection:
+            connection.execute(
+                f"""
+                INSERT INTO monthly_plans (month, expected_income_cents, planned_expenses_cents)
+                VALUES (?, ?, ?)
+                ON CONFLICT ({self._conflict_scope}month)
+                DO UPDATE SET expected_income_cents = excluded.expected_income_cents,
+                              planned_expenses_cents = excluded.planned_expenses_cents
+                """,
+                (month, income, expenses),
+            )
+
+    def save_plan_allocation(
+        self, month: str, name: str, kind: str, amount_usd: str, *,
+        goal_id: str | None = None, allocation_id: str | None = None,
+    ) -> str:
+        _month_bounds(month)
+        name = name.strip()
+        if not name:
+            raise ValueError("Enter an allocation name.")
+        if kind not in ALLOCATION_TYPES:
+            raise ValueError("Choose Savings or Investing.")
+        amount = _plan_cents(amount_usd, "Allocation amount")
+        with self._session(write=True) as connection:
+            if goal_id is not None:
+                self._require_savings_goal(connection, goal_id)
+            if allocation_id is None:
+                allocation_id = uuid4().hex
+                connection.execute(
+                    f"INSERT INTO monthly_plans (month) VALUES (?) ON CONFLICT ({self._conflict_scope}month) DO NOTHING",
+                    (month,),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO plan_allocations (allocation_id, month, name, kind, amount_cents, goal_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (allocation_id, month, name, kind, amount, goal_id),
+                )
+            else:
+                changed = connection.execute(
+                    """
+                    UPDATE plan_allocations SET name = ?, kind = ?, amount_cents = ?, goal_id = ?
+                    WHERE month = ? AND allocation_id = ?
+                    """,
+                    (name, kind, amount, goal_id, month, allocation_id),
+                ).rowcount
+                if not changed:
+                    raise ValueError("That allocation no longer exists in this month.")
+        return allocation_id
+
+    def remove_plan_allocation(self, month: str, allocation_id: str) -> None:
+        _month_bounds(month)
+        with self._session(write=True) as connection:
+            removed = connection.execute(
+                "DELETE FROM plan_allocations WHERE month = ? AND allocation_id = ?", (month, allocation_id),
+            ).rowcount
+            if not removed:
+                raise ValueError("That allocation no longer exists in this month.")
+
+    def list_savings_goals(self) -> list[SavingsGoal]:
+        with self._session() as connection:
+            goals = connection.execute(
+                "SELECT goal_id, name, target_cents, deadline FROM savings_goals ORDER BY name, goal_id"
+            ).fetchall()
+            contributions = connection.execute(
+                """
+                SELECT contribution_id, goal_id, contribution_date, amount_cents FROM goal_contributions
+                ORDER BY contribution_date DESC, contribution_id
+                """
+            ).fetchall()
+        by_goal: dict[str, list[GoalContribution]] = {}
+        for row in contributions:
+            by_goal.setdefault(row["goal_id"], []).append(GoalContribution(
+                row["contribution_id"], date.fromisoformat(row["contribution_date"]), row["amount_cents"],
+            ))
+        return [
+            SavingsGoal(
+                row["goal_id"], row["name"], row["target_cents"],
+                date.fromisoformat(row["deadline"]) if row["deadline"] is not None else None,
+                tuple(by_goal.get(row["goal_id"], ())),
+            )
+            for row in goals
+        ]
+
+    def _require_savings_goal(self, connection, goal_id: str) -> None:
+        if connection.execute("SELECT 1 FROM savings_goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
+            raise ValueError("That savings goal no longer exists.")
+
+    def save_savings_goal(
+        self, name: str, target_usd: str, deadline: date | None = None, *, goal_id: str | None = None,
+    ) -> str:
+        name = name.strip()
+        if not name:
+            raise ValueError("Enter a goal name.")
+        if deadline is not None and type(deadline) is not date:
+            raise ValueError("Choose a valid goal deadline or leave it blank.")
+        target = _plan_cents(target_usd, "Goal target")
+        values = (name, target, deadline.isoformat() if deadline is not None else None)
+        with self._session(write=True) as connection:
+            if goal_id is None:
+                goal_id = uuid4().hex
+                connection.execute(
+                    "INSERT INTO savings_goals (name, target_cents, deadline, goal_id) VALUES (?, ?, ?, ?)",
+                    (*values, goal_id),
+                )
+            else:
+                changed = connection.execute(
+                    "UPDATE savings_goals SET name = ?, target_cents = ?, deadline = ? WHERE goal_id = ?",
+                    (*values, goal_id),
+                ).rowcount
+                if not changed:
+                    raise ValueError("That savings goal no longer exists.")
+        return goal_id
+
+    def save_goal_contribution(
+        self, goal_id: str, contribution_date: date | None, amount_usd: str, *, contribution_id: str | None = None,
+    ) -> str:
+        if type(contribution_date) is not date:
+            raise ValueError("Choose a contribution date.")
+        amount = _plan_cents(amount_usd, "Contribution amount")
+        values = (contribution_date.isoformat(), amount, goal_id)
+        with self._session(write=True) as connection:
+            if contribution_id is None:
+                self._require_savings_goal(connection, goal_id)
+                contribution_id = uuid4().hex
+                connection.execute(
+                    """
+                    INSERT INTO goal_contributions (contribution_date, amount_cents, goal_id, contribution_id)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (*values, contribution_id),
+                )
+            else:
+                changed = connection.execute(
+                    """
+                    UPDATE goal_contributions SET contribution_date = ?, amount_cents = ?
+                    WHERE goal_id = ? AND contribution_id = ?
+                    """,
+                    (*values, contribution_id),
+                ).rowcount
+                if not changed:
+                    raise ValueError("That contribution no longer exists for this goal.")
+        return contribution_id
+
+    def remove_goal_contribution(self, goal_id: str, contribution_id: str) -> None:
+        with self._session(write=True) as connection:
+            removed = connection.execute(
+                "DELETE FROM goal_contributions WHERE goal_id = ? AND contribution_id = ?",
+                (goal_id, contribution_id),
+            ).rowcount
+            if not removed:
+                raise ValueError("That contribution no longer exists for this goal.")
 
     def list_category_rules(self) -> dict[str, str]:
         """Return this workspace's saved exact-description rules."""

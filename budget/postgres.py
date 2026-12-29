@@ -53,6 +53,7 @@ class PostgresBudgetDatabase(BudgetStore):
             if account_id is None:
                 raise BudgetStorageError("The personal workspace could not be opened.")
             self._account_id = account_id
+            self._ensure_default_account(_PostgresQueries(connection))
 
     @staticmethod
     def _get_account_id(connection) -> int | None:

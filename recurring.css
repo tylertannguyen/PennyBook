@@ -33,30 +33,30 @@
     font-size: 1.125rem;
 }
 
-.st-key-recurring_charges :is(.st-key-recurring_confirmed, .st-key-recurring_suggestions, details) {
+.st-key-recurring_charges :is(.st-key-recurring_confirmed, .st-key-recurring_suggestions, .st-key-upcoming_bills, details) {
     min-width: 0;
     border-color: var(--recurring-border);
     background: var(--recurring-surface);
 }
 
-.st-key-recurring_charges :is(.st-key-recurring_confirmed, .st-key-recurring_suggestions) {
+.st-key-recurring_charges :is(.st-key-recurring_confirmed, .st-key-recurring_suggestions, .st-key-upcoming_bills) {
     gap: 8px;
     padding: 16px;
 }
 
-.st-key-recurring_confirmed [data-testid="stMetricLabel"] p {
+:is(.st-key-recurring_confirmed, .st-key-upcoming_bills) [data-testid="stMetricLabel"] p {
     color: var(--recurring-text);
     font-size: 0.8125rem;
 }
 
-.st-key-recurring_confirmed [data-testid="stMetricValue"] {
+:is(.st-key-recurring_confirmed, .st-key-upcoming_bills) [data-testid="stMetricValue"] {
     color: var(--recurring-text);
     font-size: clamp(1.5rem, 3vw, 1.875rem);
     font-weight: 650;
     letter-spacing: -0.035em;
 }
 
-.st-key-recurring_confirmed [data-testid="stMetricValue"] :is(div, p) {
+:is(.st-key-recurring_confirmed, .st-key-upcoming_bills) [data-testid="stMetricValue"] :is(div, p) {
     overflow: visible;
     overflow-wrap: anywhere;
     text-overflow: clip;
@@ -89,6 +89,15 @@
 .st-key-recurring_charges .recurring-ledger :is(th, td):nth-child(3) {
     width: 23%;
     text-align: right;
+}
+
+.st-key-recurring_charges .bills-ledger :is(th, td):nth-child(2) {
+    width: 24%;
+    text-align: left;
+}
+
+.st-key-recurring_charges .bills-ledger :is(th, td):nth-child(4) {
+    width: 20%;
 }
 
 .st-key-recurring_charges .recurring-match {
@@ -148,6 +157,18 @@
 
     .st-key-recurring_charges .recurring-ledger :is(th, td):nth-child(3) {
         width: 34%;
+    }
+
+    .st-key-recurring_charges .bills-ledger :is(th, td):nth-child(2) {
+        width: 27%;
+    }
+
+    .st-key-recurring_charges .bills-ledger :is(th, td):nth-child(3) {
+        width: 23%;
+    }
+
+    .st-key-recurring_charges .bills-ledger :is(th, td):nth-child(4) {
+        width: 22%;
     }
 
     .st-key-recurring_charges [data-testid="stHorizontalBlock"]:has(.recurring-match) {

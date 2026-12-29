@@ -22,8 +22,8 @@ Use Inter or system sans-serif, thin borders, and spacing steps of 8, 16, 24, an
 
 - **Hosted landing** offers **Continue with Google** and **Try the demo**. After sign-in, show the account and **Sign out** in the sidebar and open Overview.
 - **Overview** starts with the title and month selector (latest month with data by default), then one strip for **Credits**, **Spending**, and **Net cash flow** separated by thin dividers. Follow with category spending and budget progress. Sort bars by descending spending and label each with its dollar value. Stack the two sections on narrow screens and keep controls visible.
-- **Transactions** centers on the ledger, Pennybook’s signature component. Use compact **Date**, **Description**, **Category**, and **Amount** columns with thin row dividers. Keep amounts signed and right-aligned, with tabular digits where supported and consistent USD formatting. Show spending as a positive magnitude in summaries. Put **Import CSV** by filters, duplicate review and category edits by the ledger, and IDs in transaction details.
-- **Recurring Charges** puts confirmed charges and their estimated monthly total above suggestions with **Confirm** and **Dismiss** actions.
+- **Transactions** centers on the ledger, Pennybook’s signature component. Use compact **Date**, **Description**, **Account**, **Category**, and **Amount** columns with thin row dividers. Label linked transfers in the ledger. Keep amounts signed and right-aligned, with tabular digits where supported and consistent USD formatting. Show spending as a positive magnitude in summaries. Put **Import CSV** by filters, duplicate review and category edits by the ledger, and IDs in transaction details.
+- **Recurring Charges** puts the confirmed monthly estimate first, followed by **Upcoming Bills** with a 30-day total and a compact ledger that identifies each bill as Manual or Estimated. Suggestions have **Confirm** and **Dismiss** actions.
 - **Receipts** places the preview beside editable fields on wide screens and stacks them on narrow screens. Confirm the selected match before attaching.
 
 ## States and data behavior
@@ -33,7 +33,7 @@ Use Inter or system sans-serif, thin borders, and spacing steps of 8, 16, 24, an
 - Block invalid imports with CSV row numbers and reasons. Flag possible duplicates for review and let users choose what to skip. Show import counts and saved messages.
 - Explain OCR failures and offer manual entry. When a receipt has no match, ask users to check the date and total.
 
-Keep USD calculations in integer cents. Spending uses expenses, credits include refunds, and net is credits minus spending. Limits stay monthly and estimates count only confirmed recurring charges. Preserve import confirmation and deduplication by transaction ID or file hash and row number. Keep hosted sample data in a separate temporary workspace for each demo session. Local demos use a separate `BUDGET_DB_PATH`.
+Keep USD calculations in integer cents. Spending uses expenses, credits include refunds, and net is credits minus spending. Keep confirmed transfers visible in the ledger and exclude both sides from spending, credits, budgets, and recurring suggestions. Limits stay monthly and estimates count only confirmed recurring charges. Preserve import confirmation and deduplicate by transaction ID or file hash and row number within each account. Keep hosted sample data in a separate temporary workspace for each demo session. Local demos use a separate `BUDGET_DB_PATH`.
 
 ## Review checklist
 

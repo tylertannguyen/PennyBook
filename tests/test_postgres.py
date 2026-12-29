@@ -12,7 +12,7 @@ import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from budget.database import BudgetStorageError, ImportUndoBlockedError
+from budget.database import DEFAULT_ACCOUNT_ID, BudgetStorageError, ImportUndoBlockedError, TransactionRef
 from budget.postgres import PostgresBudgetDatabase
 from budget.receipts import ReceiptFields
 from test_app import button, import_bytes, metric_values, receipt_upload, set_receipt_fields
@@ -262,7 +262,122 @@ def test_hosted_first_and_returning_sign_in_sign_out_and_private_receipt(postgre
     assert not returned.exception
     assert metric_values(returned) == baseline
     assert any(item.value == "updated@example.test" for item in returned.sidebar.text)
-    returned.selectbox(key=f"transaction_detail_{MONTH}").select("dec-003").run()
+    returned.selectbox(key=f"transaction_detail_{MONTH}").select(TransactionRef(DEFAULT_ACCOUNT_ID, "dec-003")).run()
     images = [*returned.get("image"), *returned.get("imgs")]
     assert any(img.url.startswith("data:image/png;base64,") for item in images for img in item.proto.imgs)
     assert not sentinel.exists()
+
+
+def test_postgres_category_rules_are_scoped_by_workspace(postgres_url):
+    subject = uuid4().hex
+    first = workspace(postgres_url, subject)
+    second = workspace(postgres_url, f"{subject}-second")
+    seed = b"transaction_id,date,description,amount\nseed,2026-12-01,Corner  Market,-7.00\n"
+    additional = b"transaction_id,date,description,amount\nnew,2026-12-05, CORNER market ,-4.00\n"
+
+    first.import_csv(seed)
+    first.update_categories({"seed": "Groceries"}, remember_rule=True)
+    assert second.list_category_rules() == {}
+    second.remove_category_rule("corner market")
+    assert first.list_category_rules() == {"corner market": "Groceries"}
+    assert second.preview_csv(additional)[0].proposed_category == "Uncategorized"
+
+    second.import_csv(seed)
+    second.update_categories({"seed": "Shopping"}, remember_rule=True)
+    assert first.preview_csv(additional)[0].proposed_category == "Groceries"
+    assert second.preview_csv(additional)[0].proposed_category == "Shopping"
+    first.import_csv(additional)
+    second.import_csv(additional)
+
+    reconnected = workspace(postgres_url, subject)
+    assert reconnected.list_category_rules() == {"corner market": "Groceries"}
+    assert reconnected.spending_by_category(MONTH) == {"Groceries": 1100}
+    reconnected.update_categories({"seed": "Dining"}, remember_rule=True)
+    assert reconnected.list_category_rules() == {"corner market": "Dining"}
+    assert reconnected.spending_by_category(MONTH) == {"Dining": 700, "Groceries": 400}
+    assert second.list_category_rules() == {"corner market": "Shopping"}
+    assert second.spending_by_category(MONTH) == {"Shopping": 1100}
+    with psycopg.connect(postgres_url) as connection:
+        assert connection.execute("SELECT count(*) FROM pennybook.category_rules").fetchone() == (0,)
+
+
+def test_financial_accounts_and_transfers_are_workspace_scoped(postgres_url):
+    subject = uuid4().hex
+    first = workspace(postgres_url, subject)
+    second = workspace(postgres_url, subject + "-other")
+    first_card = first.create_account("Rewards Card", "credit_card").financial_account_id
+    second_card = second.create_account("Rewards Card", "credit_card").financial_account_id
+    outgoing = TransactionRef(DEFAULT_ACCOUNT_ID, "statement-02")
+    first_incoming = TransactionRef(first_card, "statement-03")
+    second_incoming = TransactionRef(second_card, "statement-03")
+
+    for db, card in ((first, first_card), (second, second_card)):
+        db.import_csv((APP_DIR / "sample_data" / "checking_payments.csv").read_bytes())
+        assert db.import_csv(
+            (APP_DIR / "sample_data" / "credit_card_purchases.csv").read_bytes(), financial_account_id=card,
+        ).added == 3
+    with pytest.raises(ValueError, match="destination account"):
+        second.import_csv(SAMPLE, financial_account_id=first_card)
+    with pytest.raises(ValueError, match="opposite amounts"):
+        second.confirm_transfer(outgoing, first_incoming)
+
+    first.confirm_transfer(outgoing, first_incoming)
+    assert first.monthly_summary(MONTH).spending_cents == 12500
+    report = first.spending_comparison(MONTH, date(2027, 1, 1), financial_account_id=first_card)
+    group, = report.categories
+    assert (group.current_cents, group.change_cents) == (12500, None)
+    assert len(group.current_expenses) == 2
+    assert not second.spending_comparison(MONTH, date(2027, 1, 1), financial_account_id=first_card).current_has_transactions
+    assert second.monthly_summary(MONTH).spending_cents == 25000
+    assert second.transfer_review(MONTH)[1] == []
+    second.confirm_transfer(outgoing, second_incoming)
+    second.unlink_transfer(outgoing, second_incoming)
+    assert second.monthly_summary(MONTH).spending_cents == 25000
+
+    second.confirm_transfer(outgoing, second_incoming)
+    preview = second.preview_import_undo()
+    assert preview.batch.financial_account_id == second_card
+    assert second.undo_import(preview.batch.batch_id, expected_count=3) == 3
+    assert not second.transfer_review(MONTH)[1]
+    assert second.monthly_summary(MONTH).spending_cents == 12500
+    assert len(second.list_transactions(MONTH)) == 2
+    assert workspace(postgres_url, subject).transfer_review(MONTH)[1]
+    assert first.monthly_summary(MONTH).spending_cents == 12500
+    assert len(first.list_transactions(MONTH)) == 5
+    with psycopg.connect(postgres_url) as connection:
+        assert connection.execute("SELECT count(*) FROM pennybook.financial_accounts").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM pennybook.transfer_pairs").fetchone() == (0,)
+
+
+def test_bill_settings_and_estimate_overrides_are_workspace_scoped(postgres_url):
+    first = workspace(postgres_url, uuid4().hex)
+    second = workspace(postgres_url, uuid4().hex)
+    each = (APP_DIR / "sample_data" / "recurring_transactions.csv").read_bytes()
+    charges = []
+    for db in (first, second):
+        db.import_csv(each)
+        db.set_recurring_decision("cloud music", -1299, "confirmed")
+        charges.append(db.list_recurring_charges()[0])
+
+    bill_id = first.save_manual_bill("Internet", "58.21", date(2027, 1, 12), "monthly")
+    first.save_bill_override(charges[0], due_date=date(2027, 1, 6), amount_usd="11.24")
+    assert second.bill_settings() == ([], {})
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.save_manual_bill("Changed", "1.00", date(2027, 1, 13), "one-time", bill_id=bill_id)
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.remove_manual_bill(bill_id)
+
+    second.save_manual_bill("Internet", "60.18", date(2027, 1, 14), "one-time")
+    second.save_bill_override(charges[1], amount_usd="16.29")
+    first_manual, first_estimates = first.bill_settings()
+    second_manual, second_estimates = second.bill_settings()
+    assert first_manual[0].bill_id == bill_id and first_manual[0].amount_cents == 5821
+    assert second_manual[0].amount_cents == 6018
+    assert first_estimates["cloud music", -1299].amount_cents == 1124
+    assert second_estimates["cloud music", -1299].amount_cents == 1629
+    second.save_bill_override(charges[1])
+    assert second.bill_settings()[1] == {}
+    assert first.bill_settings()[1] == first_estimates
+    with psycopg.connect(postgres_url) as connection:
+        assert connection.execute("SELECT count(*) FROM pennybook.manual_bills").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM pennybook.bill_overrides").fetchone() == (0,)

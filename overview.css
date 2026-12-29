@@ -56,13 +56,13 @@
     border-color: var(--overview-action);
 }
 
-.st-key-overview :is(.st-key-overview_totals, .st-key-overview_spending, .st-key-overview_budgets) {
+.st-key-overview :is(.st-key-overview_totals, .st-key-overview_spending, .st-key-overview_budgets, .st-key-overview_comparison) {
     min-width: 0;
     border-color: var(--overview-border);
     background: var(--overview-surface);
 }
 
-.st-key-overview :is(.st-key-overview_spending, .st-key-overview_budgets) {
+.st-key-overview :is(.st-key-overview_spending, .st-key-overview_budgets, .st-key-overview_comparison) {
     gap: 8px;
     padding: 16px;
 }
@@ -76,6 +76,17 @@
 
 .st-key-overview_spending [data-testid="stVegaLiteChart"] {
     margin-top: 16px;
+}
+
+.overview-comparison-account {
+    margin: 0;
+    font-size: 0.8125rem;
+    overflow-wrap: anywhere;
+}
+
+.st-key-overview_comparison_details {
+    border-top: 1px solid var(--overview-border);
+    padding-top: 16px;
 }
 
 .st-key-overview_totals [data-testid="stColumn"] {

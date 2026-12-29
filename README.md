@@ -1,9 +1,9 @@
 # Pennybook
 
 A budgeting app built with Python and Streamlit. Import transactions, assign
-categories, set monthly spending limits, review likely recurring charges, and
-match receipts to expenses. Run it locally with SQLite or host it with Google
-sign-in and PostgreSQL.
+categories, set monthly spending limits, review recurring charges and upcoming
+bills, and match receipts to expenses. Run it locally with SQLite or host it
+with Google sign-in and PostgreSQL.
 
 ![Pennybook Overview with synthetic December spending and category budgets](docs/overview.png)
 
@@ -99,12 +99,18 @@ local mode.
        NOREPLICATION NOBYPASSRLS NOINHERIT;
    ```
 
-   Apply [001_hosted_workspaces.sql](migrations/001_hosted_workspaces.sql) once
-   as the migration owner. For example, use a private libpq service for that
-   connection.
+   Apply migrations [001](migrations/001_hosted_workspaces.sql),
+   [002](migrations/002_category_rules.sql),
+   [003](migrations/003_financial_accounts_and_transfers.sql), and
+   [004](migrations/004_upcoming_bills.sql) in order as the
+   migration owner. For an existing workspace, start with its first unapplied
+   migration. Use a private libpq service for the migration connection.
 
    ```sh
-   psql 'service=PENNYBOOK_STAGING_MIGRATIONS' -X -v ON_ERROR_STOP=1 -f migrations/001_hosted_workspaces.sql
+   psql 'service=PENNYBOOK_STAGING_MIGRATIONS' -X -v ON_ERROR_STOP=1 \
+     -f migrations/001_hosted_workspaces.sql -f migrations/002_category_rules.sql \
+     -f migrations/003_financial_accounts_and_transfers.sql \
+     -f migrations/004_upcoming_bills.sql
    ```
 
    Use the runtime login in the app’s connection URL and keep the migration owner
@@ -208,7 +214,8 @@ txn-002,2026-12-05,"Market, groceries",-42.75
   multiline descriptions.
 - Choose `YYYY-MM-DD`, `MM/DD/YYYY`, `DD/MM/YYYY`, or `YYYY/MM/DD` to match the
   file. Dates are stored in `YYYY-MM-DD` format. Descriptions must be nonblank.
-- When you map an ID column, every row must have a stable, nonblank ID. IDs and
+- Select a **Destination account** before previewing. When you map an ID
+  column, every row must have a stable, nonblank ID. IDs and
   descriptions retain their exact text, including surrounding whitespace. The
   app reserves `pennybook-file:` for IDs it generates.
 - Amounts accept an optional `+` or `-`, digits, and optionally one or two decimal
@@ -227,28 +234,79 @@ invalid. Encoding/header errors appear at line 1. Empty and header-only files ar
 rejected. For malformed quoting, validation stops when the next record boundary
 cannot be determined.
 
-An existing ID is skipped when its date, exact description, and amount in cents
-match. For example, `1.0` and `1.00` represent the same amount. Identical rows
+In the destination account, an existing ID is skipped when its date, exact
+description, and amount in cents match. For example, `1.0` and `1.00` represent the same amount. Identical rows
 with the same ID within an upload also count as skipped. Changed details under
 the same ID block the whole import and show both versions.
 
 With **No ID column**, the app generates IDs from the exact file bytes and each
 row's starting line number. Repeating the same file skips its previously saved
-rows. Across different files, rows with a matching date, amount, and description
-after ignoring case and extra whitespace are flagged as **Possible duplicate**.
+rows in that account. Across statements in the same account, rows with a
+matching date, amount, and description after ignoring case and extra whitespace
+are flagged as **Possible duplicate**.
 Select any matches you recognize in **Possible duplicates to skip**. The app
 keeps unselected matches, including legitimate repeat purchases. A row you
 chose to skip is available for review again on a later upload.
 
 Click **Confirm import** after reviewing the counts. The app saves the chosen
 rows together in one database transaction, preserves existing categories, and
-reports the added and skipped counts. Changes to the file or its settings require
-a new preview.
+reports the added and skipped counts. The preview shows the proposed category
+for each row that can be added. Changes to the destination account, file, mapping,
+or a proposed category require a new preview.
+
+## Review inbox and category rules
+
+1. In a fresh local demo database, import `sample_data/transactions.csv`. In
+   **December 2026**, click **Needs Review · 8** in Overview. Transactions
+   opens with December’s uncategorized rows. Turn on **Include all months**
+   to review older purchases too.
+2. Select **Market, weekly groceries**, choose **Groceries**, check **Use
+   this category for future matches**, and click **Apply category**. The
+   December count drops to 7 and the chart puts **$92.47** in Groceries.
+   For a bulk edit, select several rows and apply one category to them.
+3. Preview `sample_data/category_rule_followup.csv`. Its new Market purchase
+   shows **Groceries** in **Proposed category**. Confirm the import and find it
+   in the **Groceries** filter. December’s Groceries total is **$122.72**.
+   In the hosted demo, the first Market purchase is already in the sample
+   ledger and the follow-up CSV is available under **Sample statement**.
+4. Open **Saved category rules** to view the stored descriptions and categories.
+   Select a row and click **Remove selected rule** to stop future matches.
+   Saved categories stay on the transactions.
+
+Rules match the entire original description after ignoring case and extra
+whitespace. A single-row save with the rule option checked can replace an
+existing match. Rules apply to new rows, and undoing an import leaves the
+workspace’s rules available for future imports.
+
+## Named accounts and transfers
+
+Existing transactions open in **Default account**. Use **Manage accounts** in
+Transactions to create checking, savings, or credit card accounts, then use
+**Account filter** to view one account’s ledger. Overview totals cover the
+workspace.
+
+1. Create two accounts named **Everyday Checking** and **Rewards Card**. Import
+   `sample_data/checking_payments.csv` into Everyday Checking and
+   `sample_data/credit_card_purchases.csv` into Rewards Card. Both files are
+   available as built-in sample statements in the public demo. On a fresh
+   local budget, December spending starts at **$250.00** and credits at
+   **$1,125.00**.
+2. Open **Transfers** and select the **Credit card payment** out of checking and
+   **Payment received** in the card. Check both dates and accounts, then click
+   **Confirm transfer**. The ledger marks both rows as transfers. Spending is
+   **$125.00**, the sum of the two purchases, and credits are **$1,000.00**.
+3. Pick the pair under **Linked transfer** and click **Unlink transfer** to
+   restore the original totals.
+
+Suggestions require equal amounts in opposite directions, two different
+accounts, and dates no more than three days apart. Review each candidate when
+amounts repeat. Confirmed pairs are excluded from credits, spending, category
+budgets, and recurring-charge detection.
 
 ## Import history and undo
 
 **Import History** in Transactions shows each confirmed CSV’s filename, import
-time in UTC, and added and skipped counts. Transactions saved before import
+time in UTC, destination account, and added and skipped counts. Transactions saved before import
 history was introduced stay in the ledger without a batch.
 
 1. In a fresh demo database, import `sample_data/transactions.csv` twice. History
@@ -261,7 +319,8 @@ history was introduced stay in the ledger without a batch.
 
 If an import owns a transaction with a receipt, the review lists the affected
 transactions and blocks undo. You can remove those attachments in **Transaction
-details** before reviewing the import again.
+details** before reviewing the import again. If undo removes one side of a
+transfer, the remaining row returns to the reports in the same database transaction.
 
 ## Two-month sample totals
 
@@ -279,6 +338,21 @@ Utilities, Health, Shopping, Entertainment, Travel, Income, and Other. Category
 edits are saved together. Use **Search descriptions** or **Category filter** to
 find a row. Save any edits before changing filters. Imported IDs, dates,
 descriptions, and amounts are read-only in the app.
+
+## Month-over-month spending demo
+
+1. Import `sample_data/transactions.csv` into a fresh demo database. Select
+   **November 2026**, set **Market, weekly groceries** to **Groceries**, and save.
+   Repeat for the December Market purchase.
+2. With **December 2026** selected, open **Month-over-Month Spending** in Overview.
+   For full months the Groceries row shows **$92.47**, **$84.23**, and **+$8.24**.
+   For the current month, the first range ends today. The prior range ends on
+   the same day of its month, capped at that month's last day.
+3. Select the **Groceries** row and check the subtotals and contributing
+   transactions under **This Period** and **Previous Period**. Use **Account
+   filter** in Transactions to scope both lists and the comparison to one
+   account. When that account has no prior-period transactions, the comparison
+   shows a message and omits the dollar change.
 
 ## Bank CSV demo
 
@@ -341,6 +415,23 @@ group leaves the list and estimate and its saved decision is retained.
    Cloud Music is marked dismissed and the estimate returns to **$0.00**, including
    after another restart.
 
+## Upcoming bills demo
+
+1. Open **Recurring Charges → Upcoming Bills** in a fresh demo. The list and
+   total cover today through 29 days from today.
+2. Click **Add bill** and save **Internet** for **$60.00** due tomorrow as
+   **One-time**. Add **Transit** for **$25.00** due today. The list shows Transit
+   first and the upcoming total is **$85.00**. Use **Manage manual bills** to edit
+   or remove either bill. A **Monthly** bill due on the 31st uses the last day of
+   shorter months and returns to the 31st when possible.
+3. Confirm or reconfirm **Cloud Music** from the recurring sample above. Its
+   estimated bill starts one calendar month after its last charge. In **Edit estimated bill**,
+   choose Cloud Music and set its due date to today and its amount to **$14.00**.
+   It appears once as **Estimated**, bringing the upcoming total to **$99.00**
+   if both manual bills are still present. The date override applies to this
+   billing cycle. The amount override carries forward until changed or reset.
+   Bills have no effect on the ledger or budget totals.
+
 ## Receipt matching demo
 
 1. Import `sample_data/transactions.csv`. Under **Receipts**, upload the synthetic
@@ -397,6 +488,12 @@ Import history tests cover overlapping ownership, receipt protection, undo rollb
 refreshed totals, legacy transactions, and re-importing an undone file.
 Category budget tests cover saving and removing limits, month isolation, invalid
 amounts, zero spending, overspending, and updates after imports and category edits.
+Review tests cover single and bulk edits, older months, rule normalization,
+replacement, preview and undo, and isolation across workspaces and demo sessions.
+Transfer tests cover existing-data migration, duplicate IDs across accounts,
+ambiguous suggestions, reporting after linking and unlinking, and receipt-safe undo.
+Spending comparison tests cover full and partial date ranges, shorter months,
+missing history, transfer exclusion, and account-filtered drill-down subtotals.
 Receipt tests cover same-amount expenses, date boundaries, no-match revisions,
 image validation, confirmation, attachment persistence, removal, and budget totals.
 OCR tests parse synthetic text and simulate local Tesseract output and failures.
@@ -412,6 +509,8 @@ Recurring tests cover normalization, exact amounts, distinct dates, cadence
 boundaries, false positives, saved decisions, existing-database upgrades, and the
 confirmed monthly total. Streamlit tests smoke-test the recurring sample through
 import, confirm/dismiss, month changes, re-import, and a new app session.
+Upcoming bills tests cover the date window, month-end scheduling, overrides,
+manual bill edits, forecast totals, and workspace isolation.
 
 Streamlit AppTest exercises the empty state, sample import, month selection,
 metrics, category editing/saving, persistence, repeat imports, and import errors.
@@ -421,7 +520,7 @@ database logic; they do not replace either layer.
 
 ### Hosted integration tests
 
-Apply the hosted migration to a disposable PostgreSQL database. Supply the
+Apply the hosted migrations to a disposable PostgreSQL database. Supply the
 restricted app login for that database and run the suite. The integration
 tests create synthetic accounts and exercise persistence and cross-account
 access checks against PostgreSQL. Use a separate test database from any
@@ -443,14 +542,18 @@ restart the app, and sign back in to verify its saved workspace.
 app.py                         Streamlit page and display formatting
 streamlit_app.py               Hosted sign-in, account navigation, and public demo
 budget/importer.py             CSV mapping, validation, and exact cents conversion
-budget/database.py             SQLite storage, imports, categories, budgets, and receipts
+budget/database.py             Shared storage operations for imports, accounts, transfers, and reports
+budget/sqlite_schema.py        Local schema and existing database upgrades
 budget/receipts.py             Receipt field and image validation
 budget/receipt_ocr.py          Optional local Tesseract invocation
 budget/receipt_text.py         Receipt text parsing
 budget/recurring.py            Pure monthly-charge matching rule
+budget/bills.py                Date scheduling and upcoming bill forecast
 sample_data/transactions.csv   Synthetic two-month demo
 sample_data/portfolio_demo.csv Synthetic ledger with a monthly subscription
 sample_data/bank_statement.csv  Synthetic bank-style CSV without transaction IDs
+sample_data/checking_payments.csv, credit_card_purchases.csv  Synthetic transfer walkthrough
+sample_data/category_rule_followup.csv  Synthetic purchase for the category-rule demo
 sample_data/market_receipt.png  Synthetic receipt for the Market expense
 sample_data/recurring_transactions.csv  Subscription and false-positive demo
 budget/postgres.py             Identity-scoped PostgreSQL storage

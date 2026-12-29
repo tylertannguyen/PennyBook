@@ -26,6 +26,7 @@
 
 .st-key-transactions h2 {
     font-size: clamp(1.5rem, 3vw, 2rem);
+    scroll-margin-top: 4rem;
 }
 
 .st-key-transactions h3 {
@@ -131,7 +132,7 @@
     overflow-wrap: anywhere;
 }
 
-.st-key-transactions_history .import-history-file time {
+.st-key-transactions_history .import-history-file :is(time, .import-history-account) {
     display: block;
     font-size: 0.8125rem;
 }
@@ -153,7 +154,7 @@
 
     .st-key-transactions_toolbar [data-testid="stHorizontalBlock"] {
         display: grid;
-        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         align-items: end;
         gap: 8px;
     }

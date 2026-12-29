@@ -16,7 +16,7 @@ import pyarrow.ipc
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from budget.database import BudgetDatabase
+from budget.database import DEFAULT_ACCOUNT_ID, BudgetDatabase, TransactionRef
 from budget.receipts import ReceiptFields
 
 
@@ -24,6 +24,7 @@ APP_DIR = Path(__file__).resolve().parents[1]
 SAMPLE = (APP_DIR / "sample_data" / "transactions.csv").read_bytes()
 BANK_SAMPLE = (APP_DIR / "sample_data" / "bank_statement.csv").read_bytes()
 RECEIPT_SAMPLE = (APP_DIR / "sample_data" / "market_receipt.png").read_bytes()
+RULE_FOLLOWUP = (APP_DIR / "sample_data" / "category_rule_followup.csv").read_bytes()
 
 
 def button(app, label):
@@ -55,7 +56,7 @@ def metric_values(app):
 
 
 def ledger_table(app):
-    return next(table for table in app.dataframe if list(table.value.columns) == ["Date", "Description", "Category", "Amount"])
+    return next(table for table in app.dataframe if "Category" in table.value.columns and "Date" in table.value.columns)
 
 
 def import_table(app):
@@ -92,7 +93,8 @@ def test_empty_state_before_first_import(app):
     assert any("Your budget starts here" in item.value for item in ui.info)
     assert any("No transactions yet. Import a CSV" in item.value for item in ui.info)
     assert not metric_values(ui)
-    assert not ui.selectbox
+    assert not any(item.label == "Month" for item in ui.selectbox)
+    assert ui.selectbox(key="import_account").value == DEFAULT_ACCOUNT_ID
     assert button(ui, "Preview import").disabled
 
 
@@ -114,7 +116,7 @@ def test_sample_import_latest_month_and_month_navigation(app):
     assert "-$92.47" in table.value["Amount"].tolist()
     assert chart_values(ui) == pytest.approx({"Uncategorized": 1538.66})
     columns = json.loads(table.proto.columns)
-    for name in ("Date", "Description", "Amount"):
+    for name in ("Date", "Description", "Account", "Amount"):
         assert columns[name]["disabled"] is True
     assert columns["Amount"]["alignment"] == "right"
     assert columns["Category"]["type_config"]["type"] == "selectbox"
@@ -152,8 +154,7 @@ def test_category_save_updates_chart_and_survives_restart_and_reimport(app):
     ui.text_input(key="transaction_search").set_value("  mARkeT  ").run()
     ui.selectbox(key="transaction_category").select("Uncategorized").run()
     assert ledger_table(ui).value["Description"].tolist() == ["Market, weekly groceries"]
-    revision = ui.session_state["editor_revision"]
-    ui.session_state[f"transactions_2026-12_{revision}"] = {
+    ui.session_state[ledger_table(ui).key] = {
         "edited_rows": {0: {"Category": "Groceries"}},
         "added_rows": [],
         "deleted_rows": [],
@@ -307,7 +308,7 @@ def test_import_history_undo_protects_receipts_and_refreshes_overview(app):
     assert any("december-overlap.csv" in item.proto.body and "1 added · 1 skipped" in item.proto.body for item in ui.get("html"))
     db.update_categories({"dec-003": "Groceries", "new-grocery": "Groceries"})
     db.set_budget_limit("2026-12", "Groceries", "100.00")
-    ui.selectbox(key="transaction_detail_2026-12").select("new-grocery").run()
+    ui.selectbox(key="transaction_detail_2026-12").select(TransactionRef(DEFAULT_ACCOUNT_ID, "new-grocery")).run()
     imported_metrics = metric_values(ui)
     assert imported_metrics["Spending"] == "$1,563.66"
     assert budget_rows(ui)["Groceries"]["Balance"] == "$17.47 over budget"
@@ -410,7 +411,7 @@ def test_budget_balances_refresh_after_recategorization_and_import(app):
     }
 
     table = ledger_table(ui).value
-    ui.session_state[f"transactions_2026-12_{ui.session_state['editor_revision']}"] = {
+    ui.session_state[ledger_table(ui).key] = {
         "edited_rows": {
             int(index): {"Category": "Groceries"}
             for index in table.index[table["Description"].isin(["Market, weekly groceries", "Returned purchase"])]
@@ -457,7 +458,7 @@ def set_receipt_fields(ui, total):
 
 
 def receipt_matches(ui):
-    return next(table for table in ui.dataframe if list(table.value.columns) == ["Date", "Description", "Amount"])
+    return next(table for table in ui.dataframe if list(table.value.columns) == ["Date", "Description", "Account", "Amount"])
 
 
 def select_receipt_match(ui, row):
@@ -484,7 +485,7 @@ def test_receipt_matches_can_be_revised_when_no_expense_qualifies(app):
         assert total.value == "92.48"
         total.set_value("92.47").run()
         assert receipt_matches(ui).value.to_dict("records") == [
-            {"Date": "2026-12-05", "Description": "Market, weekly groceries", "Amount": "-$92.47"},
+            {"Date": "2026-12-05", "Description": "Market, weekly groceries", "Account": "Default account", "Amount": "-$92.47"},
         ]
         assert button(ui, "Attach receipt").disabled
     assert BudgetDatabase(database_path).list_receipts("dec-003") == []
@@ -573,8 +574,8 @@ def test_receipt_confirmation_and_removal_keep_budget_totals(app):
         ui.run()
         set_receipt_fields(ui, "92.47")
         assert receipt_matches(ui).value.to_dict("records") == [
-            {"Date": "2026-12-05", "Description": "Market, weekly groceries", "Amount": "-$92.47"},
-            {"Date": "2026-12-07", "Description": "Other grocery store", "Amount": "-$92.47"},
+            {"Date": "2026-12-05", "Description": "Market, weekly groceries", "Account": "Default account", "Amount": "-$92.47"},
+            {"Date": "2026-12-07", "Description": "Other grocery store", "Account": "Default account", "Amount": "-$92.47"},
         ]
         assert button(ui, "Attach receipt").disabled
         select_receipt_match(ui, 1)
@@ -589,13 +590,13 @@ def test_receipt_confirmation_and_removal_keep_budget_totals(app):
     assert db.list_receipts("dec-003")[0].image == RECEIPT_SAMPLE
     assert db.list_receipts("dec-extra") == []
     assert any("Receipt attached." in item.value for item in ui.success)
-    assert any(item.value == "2026-12-05 · Market, weekly groceries · -$92.47 · ID dec-003" for item in ui.text)
+    assert any(item.value == "2026-12-05 · Market, weekly groceries · -$92.47 · Default account · ID dec-003" for item in ui.text)
     assert metric_values(ui) == before_metrics
     assert budget_rows(ui) == before_budgets
-    assert ui.selectbox(key="transaction_detail_2026-12").value == "dec-003"
+    assert ui.selectbox(key="transaction_detail_2026-12").value == TransactionRef(DEFAULT_ACCOUNT_ID, "dec-003")
 
     restarted = AppTest.from_file(str(APP_DIR / "app.py"), default_timeout=20).run()
-    restarted.selectbox(key="transaction_detail_2026-12").select("dec-003").run()
+    restarted.selectbox(key="transaction_detail_2026-12").select(TransactionRef(DEFAULT_ACCOUNT_ID, "dec-003")).run()
     assert not restarted.exception
     assert any(item.value == "Market · 2026-12-05 · $92.47" for item in restarted.text)
     assert restarted.get("image") or restarted.get("imgs")
@@ -660,3 +661,225 @@ def test_public_demo_entry_point_isolates_seed_and_sample_changes(tmp_path, monk
     finally:
         first_dir.cleanup()
         second_dir.cleanup()
+
+
+def select_table_rows(ui, key, *indices):
+    ui.session_state[key] = {"selection": {"rows": list(indices), "columns": [], "cells": []}}
+    ui.run()
+    assert not ui.exception
+
+
+def apply_review_category(ui, category, *, remember=False):
+    next(widget for widget in ui.selectbox if widget.label == "Category to apply").select(category)
+    if remember:
+        option = next(widget for widget in ui.checkbox if widget.label == "Use this category for future matches")
+        assert not option.value
+        option.check()
+    button(ui, "Apply category").click().run()
+    assert not ui.exception
+
+
+def test_review_inbox_preserves_selected_month_and_can_apply_one_category_across_months(app):
+    ui, database_path = app
+    import_bytes(ui, SAMPLE)
+    ui.selectbox(key="selected_month").select("2026-11").run()
+    baseline = metric_values(ui)
+
+    button(ui, "Needs Review · 8").click().run()
+    assert ui.selectbox(key="selected_month").value == "2026-11"
+    assert ui.selectbox(key="transaction_category").value == "Needs Review"
+    assert ledger_table(ui).value["Date"].str.startswith("2026-11").all()
+    assert not ui.checkbox(key="review_all_months").value
+
+    ui.checkbox(key="review_all_months").check().run()
+    table = ledger_table(ui)
+    assert len(table.value) == 16
+    markets = table.value.index[table.value["Description"] == "Market, weekly groceries"]
+    select_table_rows(ui, table.key, *map(int, markets))
+    assert all(widget.label != "Use this category for future matches" for widget in ui.checkbox)
+    apply_review_category(ui, "Groceries")
+
+    assert button(ui, "Needs Review · 7")
+    assert ui.selectbox(key="selected_month").value == "2026-11"
+    assert len(ledger_table(ui).value) == 14
+    assert metric_values(ui) == baseline
+    assert chart_values(ui)["Groceries"] == 84.23
+    result = BudgetDatabase(database_path)
+    assert result.spending_by_category("2026-12")["Groceries"] == 9247
+    assert result.list_category_rules() == {}
+    button(ui, "Needs Review · 7").click().run()
+    assert not ui.checkbox(key="review_all_months").value
+    assert len(ledger_table(ui).value) == 7
+
+
+def test_review_rule_is_previewed_on_followup_import_and_can_be_removed(app):
+    ui, database_path = app
+    import_bytes(ui, SAMPLE)
+    button(ui, "Needs Review · 8").click().run()
+    table = ledger_table(ui)
+    market, = table.value.index[table.value["Description"] == "Market, weekly groceries"]
+    select_table_rows(ui, table.key, int(market))
+    apply_review_category(ui, "Groceries", remember=True)
+    assert button(ui, "Needs Review · 7")
+
+    with csv_upload(RULE_FOLLOWUP, "category_rule_followup.csv"):
+        ui.run()
+        button(ui, "Preview import").click().run()
+        assert import_table(ui)["Proposed category"].tolist() == ["Groceries"]
+        assert button(ui, "Needs Review · 7")
+        button(ui, "Confirm import").click().run()
+
+    assert button(ui, "Needs Review · 7")
+    assert metric_values(ui)["Spending"] == "$1,568.91"
+    assert chart_values(ui)["Groceries"] == 122.72
+    assert "MARKET" not in " ".join(ledger_table(ui).value["Description"])
+    rules = next(table for table in ui.dataframe if "Matched description" in table.value.columns)
+    assert rules.value.to_dict("records") == [
+        {"Matched description": "market, weekly groceries", "Category": "Groceries"},
+    ]
+    select_table_rows(ui, rules.key, 0)
+    button(ui, "Remove selected rule").click().run()
+    assert any(item.value == "Category rule removed." for item in ui.success)
+    assert BudgetDatabase(database_path).list_category_rules() == {}
+    assert chart_values(ui)["Groceries"] == 122.72
+
+
+def test_demo_category_rules_are_isolated_between_browser_sessions():
+    entry_point = str(APP_DIR / "streamlit_app.py")
+    first = AppTest.from_file(entry_point, default_timeout=20).run()
+    second = AppTest.from_file(entry_point, default_timeout=20).run()
+    for session in (first, second):
+        button(session, "Try the demo").click().run()
+        assert not session.exception
+    first_dir = first.session_state["public_demo_directory"]
+    second_dir = second.session_state["public_demo_directory"]
+
+    try:
+        button(first, "Needs Review · 9").click().run()
+        table = ledger_table(first)
+        market, = table.value.index[table.value["Description"] == "Market, weekly groceries"]
+        select_table_rows(first, table.key, int(market))
+        apply_review_category(first, "Groceries", remember=True)
+
+        for session, expected in ((first, "Groceries"), (second, "Uncategorized")):
+            next(item for item in session.selectbox if item.label == "Sample statement").select(
+                "category_rule_followup.csv",
+            ).run()
+            button(session, "Preview import").click().run()
+            assert import_table(session)["Proposed category"].tolist() == [expected]
+            button(session, "Confirm import").click().run()
+            assert not session.exception
+
+        assert button(first, "Needs Review · 8")
+        assert button(second, "Needs Review · 10")
+        second_db = BudgetDatabase(Path(second_dir.name) / "budget.sqlite3")
+        assert second_db.list_category_rules() == {}
+        assert second_db.spending_by_category("2026-12") == {"Uncategorized": 158190}
+    finally:
+        first_dir.cleanup()
+        second_dir.cleanup()
+
+
+def test_named_accounts_and_card_payment_demo(app):
+    ui, database_path = app
+    checking_csv = (APP_DIR / "sample_data" / "checking_payments.csv").read_bytes()
+    card_csv = (APP_DIR / "sample_data" / "credit_card_purchases.csv").read_bytes()
+    next(item for item in ui.text_input if item.label == "Account name").set_value("Everyday Checking")
+    button(ui, "Create account").click().run()
+    checking = ui.selectbox(key="import_account").value
+    assert checking != DEFAULT_ACCOUNT_ID
+    import_bytes(ui, checking_csv, "checking_payments.csv")
+
+    next(item for item in ui.text_input if item.label == "Account name").set_value("Rewards Card")
+    next(item for item in ui.selectbox if item.label == "Account type").select("credit_card")
+    button(ui, "Create account").click().run()
+    card = ui.selectbox(key="import_account").value
+    assert card not in (DEFAULT_ACCOUNT_ID, checking)
+    import_bytes(ui, card_csv, "credit_card_purchases.csv")
+
+    assert metric_values(ui) == {
+        "Total credits": "$1,125.00", "Spending": "$250.00", "Net cash flow": "$875.00",
+    }
+    ui.selectbox(key="transaction_account").select(card).run()
+    assert set(ledger_table(ui).value["Account"]) == {"Rewards Card"}
+    assert len(ledger_table(ui).value) == 3
+    assert button(ui, "Confirm transfer").disabled
+
+    pair = (TransactionRef(checking, "statement-02"), TransactionRef(card, "statement-03"))
+    next(item for item in ui.selectbox if item.label == "Suggested transfer").select(pair).run()
+    assert any("Everyday Checking" in item.value and "Credit card payment" in item.value for item in ui.text)
+    assert any("Rewards Card" in item.value and "Payment received" in item.value for item in ui.text)
+    assert metric_values(ui)["Spending"] == "$250.00"
+    button(ui, "Confirm transfer").click().run()
+    assert not ui.exception
+    assert metric_values(ui) == {
+        "Total credits": "$1,000.00", "Spending": "$125.00", "Net cash flow": "$875.00",
+    }
+    ui.selectbox(key="transaction_account").select(None).run()
+    ledger = ledger_table(ui).value
+    assert len(ledger) == 5 and ledger["Status"].tolist().count("Transfer") == 2
+    assert button(ui, "Needs Review · 3")
+    assert BudgetDatabase(database_path).spending_by_category("2026-12") == {"Uncategorized": 12500}
+
+    next(item for item in ui.selectbox if item.label == "Linked transfer").select(pair).run()
+    button(ui, "Unlink transfer").click().run()
+    assert metric_values(ui)["Spending"] == "$250.00"
+
+
+def test_month_over_month_comparison_and_drill_down_follow_the_account_filter(app):
+    ui, database_path = app
+    import_bytes(ui, (
+        b"transaction_id,date,description,amount\n"
+        b"check-nov,2024-11-09,November groceries,-15.00\n"
+        b"check-dec,2024-12-06,December groceries,-19.50\n"
+        b"check-extra,2024-12-10,Extra groceries,-4.17\n"
+    ))
+    db = BudgetDatabase(database_path)
+    card = db.create_account("Rewards Card", "credit_card").financial_account_id
+    ui.run().selectbox(key="import_account").select(card).run()
+    import_bytes(ui, b"transaction_id,date,description,amount\ncard-dec,2024-12-09,Card groceries,-30.25\n")
+    db.update_categories({
+        "check-nov": "Groceries", "check-dec": "Groceries", "check-extra": "Groceries",
+        TransactionRef(card, "card-dec"): "Groceries",
+    })
+    ui.run()
+
+    def comparison_table():
+        return next(table for table in ui.dataframe if "This Period" in table.value.columns)
+
+    def detail_tables():
+        return [table.value for table in ui.dataframe if table.key is None and "Description" in table.value.columns]
+
+    assert {"**This Period** · 2024-12-01 to 2024-12-31", "**Previous Period** · 2024-11-01 to 2024-11-30"} <= {
+        item.value for item in ui.caption
+    }
+    assert comparison_table().value.to_dict("records") == [
+        {"Category": "Groceries", "This Period": "$53.92", "Previous Period": "$15.00", "Dollar Change": "+$38.92"},
+    ]
+    baseline = metric_values(ui)
+    ui.selectbox(key="transaction_account").select(DEFAULT_ACCOUNT_ID).run()
+    assert comparison_table().value.to_dict("records") == [
+        {"Category": "Groceries", "This Period": "$23.67", "Previous Period": "$15.00", "Dollar Change": "+$8.67"},
+    ]
+    select_table_rows(ui, comparison_table().key, 0)
+    assert {"**This Period** · Subtotal **$23.67**", "**Previous Period** · Subtotal **$15.00**"} <= {
+        item.value for item in ui.markdown
+    }
+    current, previous = detail_tables()
+    assert current["Description"].tolist() == ["Extra groceries", "December groceries"]
+    assert current["Amount"].tolist() == ["-$4.17", "-$19.50"]
+    assert previous["Description"].tolist() == ["November groceries"]
+    assert previous["Amount"].tolist() == ["-$15.00"]
+    assert set(current["Account"]) == set(previous["Account"]) == {"Default account"}
+
+    ui.selectbox(key="transaction_account").select(card).run()
+    assert any("No transactions in the previous period" in item.value for item in ui.info)
+    assert comparison_table().value.to_dict("records") == [
+        {"Category": "Groceries", "This Period": "$30.25", "Previous Period": "—"},
+    ]
+    assert not detail_tables()
+    select_table_rows(ui, comparison_table().key, 0)
+    current, = detail_tables()
+    assert current["Description"].tolist() == ["Card groceries"]
+    assert current["Account"].tolist() == ["Rewards Card"]
+    assert metric_values(ui) == baseline

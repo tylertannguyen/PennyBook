@@ -4,6 +4,7 @@ The real Streamlit app, detector, decision persistence, reruns, and monthly
 budget calculations execute against a temporary on-disk SQLite database.
 """
 
+from datetime import date, timedelta
 from io import BytesIO
 import json
 from pathlib import Path
@@ -241,3 +242,77 @@ def test_import_that_breaks_cadence_removes_confirmed_group_from_estimate(app, r
     db = BudgetDatabase(database_path)
     assert db.list_recurring_charges() == []
     assert db.confirmed_recurring_total() == 0
+
+
+def upcoming_total(app):
+    return next(item.value for item in app.metric if item.label == "Total due in the next 30 days")
+
+
+def test_manual_bills_add_in_due_date_order_and_refresh_total(app):
+    ui, database_path = app
+    assert upcoming_total(ui) == "$0.00"
+    assert any(item.value == "No bills due in the next 30 days" for item in ui.caption)
+    today = date.today()
+    for name, price, due in (
+        ("Synthetic internet", "62.10", today + timedelta(days=8)),
+        ("Synthetic transit", "19.35", today + timedelta(days=1)),
+    ):
+        ui.text_input(key="add_manual_bill_name").set_value(name)
+        ui.text_input(key="add_manual_bill_amount").set_value(price)
+        ui.date_input(key="add_manual_bill_date").set_value(due)
+        next(item for item in ui.button if item.label == "Save bill").click().run()
+        assert not ui.exception
+
+    table = next(item.proto.body for item in ui.get("html") if 'aria-label="Upcoming bills"' in item.proto.body)
+    assert table.index("Synthetic transit") < table.index("Synthetic internet")
+    assert upcoming_total(ui) == "$81.45"
+    assert upcoming_total(new_session()) == "$81.45"
+    bills = BudgetDatabase(database_path).bill_settings()[0]
+    transit = next(bill for bill in bills if bill.name == "Synthetic transit")
+    next(item for item in ui.selectbox if item.label == "Manual bill").select(transit.bill_id).run()
+    ui.text_input(key=f"edit_bill_{transit.bill_id}_amount").set_value("21.25")
+    [save for save in ui.button if save.label == "Save bill"][-1].click().run()
+    assert upcoming_total(ui) == "$83.35"
+    next(item for item in ui.button if item.label == "Remove bill").click().run()
+    assert upcoming_total(ui) == "$62.10"
+    assert monthly_values(ui) == {}
+
+
+def test_confirmed_bill_is_edited_in_place_without_changing_monthly_reports(app, recurring_sample):
+    ui, _ = app
+    import_bytes(ui, recurring_sample)
+    original = monthly_values(ui)
+    decision_button(ui, "confirm").click().run()
+    next(item for item in ui.selectbox if item.label == "Detected bill").select(("cloud music", -1299)).run()
+    next(item for item in ui.date_input if item.label == "Next due date override").set_value(
+        date.today() + timedelta(days=3),
+    )
+    next(item for item in ui.text_input if item.label == "Amount override (USD)").set_value("14.58")
+    next(item for item in ui.button if item.label == "Save override").click().run()
+    assert not ui.exception
+    table = next(item.proto.body for item in ui.get("html") if 'aria-label="Upcoming bills"' in item.proto.body)
+    assert table.count("Cloud Music") == 1
+    assert "<td>Estimated</td>" in table
+    assert upcoming_total(ui) == "$14.58"
+    assert confirmed_estimate(ui) == "$12.99"
+    assert monthly_values(ui) == original
+
+
+def test_manual_bill_is_visible_only_in_its_demo_session():
+    entry_point = str(APP_DIR / "streamlit_app.py")
+    first = AppTest.from_file(entry_point, default_timeout=20).run()
+    second = AppTest.from_file(entry_point, default_timeout=20).run()
+    for session in (first, second):
+        next(item for item in session.button if item.label == "Try the demo").click().run()
+        assert not session.exception
+        assert upcoming_total(session) == "$0.00"
+
+    try:
+        first.text_input(key="add_manual_bill_name").set_value("Demo phone bill")
+        first.text_input(key="add_manual_bill_amount").set_value("20.40")
+        next(item for item in first.button if item.label == "Save bill").click().run()
+        assert upcoming_total(first) == "$20.40"
+        assert upcoming_total(second.run()) == "$0.00"
+    finally:
+        for session in (first, second):
+            session.session_state["public_demo_directory"].cleanup()

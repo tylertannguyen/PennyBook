@@ -233,7 +233,7 @@ def test_hosted_first_and_returning_sign_in_sign_out_and_private_receipt(postgre
     ui.run()
     assert not ui.exception
     panels = [element.proto.body for element in ui.get("html")]
-    assert any("Import a bank statement" in panel for panel in panels)
+    assert button(ui, "Import a bank statement")
     assert any("Skip setup" in panel for panel in panels)
     assert any(item.value == "first@example.test" for item in ui.sidebar.text)
     assert not metric_values(ui)
@@ -381,3 +381,64 @@ def test_bill_settings_and_estimate_overrides_are_workspace_scoped(postgres_url)
     with psycopg.connect(postgres_url) as connection:
         assert connection.execute("SELECT count(*) FROM pennybook.manual_bills").fetchone() == (0,)
         assert connection.execute("SELECT count(*) FROM pennybook.bill_overrides").fetchone() == (0,)
+
+
+def test_monthly_plans_goals_and_contributions_are_workspace_scoped(postgres_url):
+    first_subject, second_subject = uuid4().hex, uuid4().hex
+    first = workspace(postgres_url, first_subject)
+    second = workspace(postgres_url, second_subject)
+    trip = first.save_savings_goal("Trip", "1200", date(2027, 6, 1))
+    first.save_monthly_plan(MONTH, "2200", "1900")
+    allocation = first.save_plan_allocation(MONTH, "Trip fund", "savings", "100", goal_id=trip)
+    contribution = first.save_goal_contribution(trip, date(2026, 12, 20), "60")
+    assert not second.list_planning_months()
+    assert not second.list_savings_goals()
+    assert second.monthly_plan(MONTH).earmarked_cents == 0
+
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.save_plan_allocation(MONTH, "Invalid link", "savings", "100", goal_id=trip)
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.save_savings_goal("Changed", "2.00", goal_id=trip)
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.save_goal_contribution(trip, date(2026, 12, 23), "50")
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.remove_goal_contribution(trip, contribution)
+    with pytest.raises(ValueError, match="no longer exists"):
+        second.remove_plan_allocation(MONTH, allocation)
+    assert not second.list_planning_months()
+
+    other_trip = second.save_savings_goal("Trip", "800")
+    second.save_monthly_plan(MONTH, "500", "450")
+    second.save_plan_allocation(MONTH, "Trip fund", "investing", "50", goal_id=other_trip)
+    second.save_goal_contribution(other_trip, date(2026, 12, 20), "15")
+    assert second.monthly_plan(MONTH).left_cents == 0
+    assert second.list_savings_goals()[0].saved_cents == 1500
+
+    reopened = workspace(postgres_url, first_subject)
+    assert reopened.monthly_plan(MONTH).left_cents == 20000
+    assert reopened.list_savings_goals()[0].saved_cents == 6000
+    assert reopened.monthly_summary(MONTH).spending_cents == 0
+    assert reopened.list_transactions(MONTH) == []
+
+    with psycopg.connect(postgres_url) as connection:
+        counts = connection.execute(
+            """
+            SELECT (SELECT count(*) FROM pennybook.monthly_plans),
+                   (SELECT count(*) FROM pennybook.savings_goals),
+                   (SELECT count(*) FROM pennybook.plan_allocations),
+                   (SELECT count(*) FROM pennybook.goal_contributions)
+            """
+        ).fetchone()
+        assert counts == (0, 0, 0, 0)
+        connection.execute(
+            "SELECT set_config('pennybook.oidc_issuer', %s, true), set_config('pennybook.oidc_subject', %s, true)",
+            (ISSUER, second_subject),
+        )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), connection.transaction():
+            connection.execute(
+                """
+                INSERT INTO pennybook.goal_contributions (contribution_id, goal_id, contribution_date, amount_cents)
+                VALUES (%s, %s, '2026-12-20', 1500)
+                """,
+                (uuid4().hex, trip),
+            )

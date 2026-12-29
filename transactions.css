@@ -1,100 +1,22 @@
-.st-key-transactions {
-    --ledger-canvas: #F6F8FA;
-    --ledger-surface: #FFFFFF;
-    --ledger-text: #17212E;
-    --ledger-border: #DCE2EA;
-    --ledger-action: #2457D6;
-    --ledger-font: Inter, system-ui, sans-serif;
+.st-key-transactions_heading {
+    gap: var(--pennybook-space-sm);
     min-width: 0;
-    gap: 16px;
-    padding: 24px;
-    background: var(--ledger-canvas);
-    color: var(--ledger-text);
-    font-family: var(--ledger-font);
-    font-variant-numeric: tabular-nums;
 }
 
-.st-key-transactions :is(h2, h3, p, input, button, summary) {
-    font-family: var(--ledger-font);
-}
-
-.st-key-transactions :is(h2, h3) {
-    padding: 0;
-    color: var(--ledger-text);
-    letter-spacing: -0.025em;
-}
-
-.st-key-transactions h2 {
-    font-size: clamp(1.5rem, 3vw, 2rem);
-    scroll-margin-top: 4rem;
-}
-
-.st-key-transactions h3 {
-    font-size: 1.125rem;
-}
-
-.st-key-transactions :is(.st-key-transactions_import, .st-key-transactions_history) h3 {
-    padding-bottom: 8px;
+.st-key-transactions_toolbar {
+    padding-top: var(--pennybook-space-sm);
 }
 
 .st-key-transactions :is(.st-key-transactions_ledger, .st-key-transactions_import, .st-key-transactions_history) {
     min-width: 0;
-    gap: 8px;
-    padding: 16px;
-    border-color: var(--ledger-border);
-    background: var(--ledger-surface);
-}
-
-.st-key-transactions [data-testid="stWidgetLabel"] p {
-    color: var(--ledger-text);
-    font-size: 0.8125rem;
-}
-
-.st-key-transactions :is([data-testid="stTextInputRootElement"], [data-testid="stSelectbox"] [role="group"]) {
-    border-color: var(--ledger-border);
-    background: var(--ledger-surface);
-}
-
-.st-key-transactions :is([data-testid="stTextInputRootElement"], [data-testid="stSelectbox"] [role="group"]):focus-within {
-    border-color: var(--ledger-action);
-}
-
-.st-key-transactions [data-testid="stFileUploaderDropzone"] {
-    border-color: var(--ledger-border);
-    background: var(--ledger-canvas);
-}
-
-.st-key-transactions :is([data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"]):enabled,
-.st-key-transactions .ledger-import {
-    border-color: var(--ledger-action);
-    background: var(--ledger-action);
-    color: var(--ledger-surface);
-}
-
-.st-key-transactions .ledger-import {
-    display: inline-flex;
-    align-items: center;
-    min-height: 38px;
-    padding: 0 16px;
-    border-radius: 8px;
-    font-size: 0.875rem;
-    font-weight: 600;
-    text-decoration: none;
-    white-space: nowrap;
-}
-
-.st-key-transactions :is(button, a):focus-visible {
-    outline: 2px solid var(--ledger-action);
-    outline-offset: 2px;
+    gap: var(--pennybook-space-sm);
+    padding: var(--pennybook-space-md);
+    background: var(--workspace-surface);
 }
 
 .st-key-transactions :is([data-testid="stDataFrame"], .stDataFrameResizable) {
     min-width: 0;
     max-width: 100%;
-}
-
-.st-key-transactions .stDataFrameResizable {
-    border-color: var(--ledger-border) !important;
 }
 
 .st-key-transactions .dvn-scroller {
@@ -103,10 +25,8 @@
 
 .st-key-transactions .ledger-scroll-hint {
     display: none;
-    max-width: calc(100% - 112px);
     margin: 0;
-    color: var(--ledger-text);
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
 }
 
 .st-key-transactions [data-testid="stText"] {
@@ -123,18 +43,17 @@
 .st-key-transactions_history .import-history-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto 4rem;
-    gap: 8px 16px;
+    gap: var(--pennybook-space-sm) var(--pennybook-space-md);
     align-items: baseline;
-    padding: 8px 0;
-    border-top: 1px solid var(--ledger-border);
-    color: var(--ledger-text);
-    font-size: 0.875rem;
+    padding: var(--pennybook-space-sm) 0;
+    border-top: 1px solid var(--workspace-border);
+    font-size: 0.9375rem;
     overflow-wrap: anywhere;
 }
 
 .st-key-transactions_history .import-history-file :is(time, .import-history-account) {
     display: block;
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
 }
 
 .st-key-transactions_history .import-history-status {
@@ -148,15 +67,11 @@
 }
 
 @media (max-width: 760px) {
-    .st-key-transactions {
-        padding: 16px;
-    }
-
     .st-key-transactions_toolbar [data-testid="stHorizontalBlock"] {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         align-items: end;
-        gap: 8px;
+        gap: var(--pennybook-space-sm);
     }
 
     .st-key-transactions_toolbar [data-testid="stColumn"] {
@@ -164,7 +79,7 @@
         width: 100%;
     }
 
-    .st-key-transactions_toolbar [data-testid="stColumn"]:first-child {
+    .st-key-transactions_toolbar [data-testid="stColumn"]:is(:first-child, :last-child) {
         grid-column: 1 / -1;
     }
 

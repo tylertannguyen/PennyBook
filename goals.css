@@ -1,0 +1,80 @@
+.st-key-goals {
+    --goals-canvas: #F6F8FA;
+    --goals-surface: #FFFFFF;
+    --goals-text: #17212E;
+    --goals-border: #DCE2EA;
+    --goals-action: #2457D6;
+    --goals-error: #A82925;
+    min-width: 0;
+    padding: var(--pennybook-space-lg);
+    gap: var(--pennybook-space-md);
+    background: var(--goals-canvas);
+    color: var(--goals-text);
+    font-variant-numeric: tabular-nums;
+}
+
+.st-key-goals :is(h2, h3, h4) {
+    color: var(--goals-text);
+    padding: 0;
+    overflow-wrap: anywhere;
+}
+
+.st-key-goals :is(.st-key-monthly_plan, [class*="st-key-savings_goal_"]) {
+    min-width: 0;
+    border-color: var(--goals-border);
+    background: var(--goals-surface);
+    padding: var(--pennybook-space-md);
+}
+
+.st-key-plan_totals [data-testid="stMetricValue"] {
+    color: var(--goals-text);
+    font-size: clamp(1.125rem, 3vw, 1.875rem);
+    font-weight: 650;
+}
+
+.st-key-plan_totals [data-testid="stMetricValue"] :is(div, p) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.st-key-plan_totals [data-testid="stMetricLabel"] p {
+    white-space: normal;
+}
+
+.st-key-plan_shortfall :is([data-testid="stMetricLabel"] p, [data-testid="stMetricValue"]) {
+    color: var(--goals-error);
+}
+
+.st-key-goals .goal-progress p {
+    color: var(--goals-text);
+    margin: var(--pennybook-space-sm) 0;
+}
+
+.st-key-goals progress {
+    display: block;
+    width: 100%;
+    height: 6px;
+    accent-color: #64748B;
+}
+
+.st-key-goals :is([data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"]):enabled {
+    background: var(--goals-action);
+    border-color: var(--goals-action);
+    color: var(--goals-surface);
+}
+
+@media (max-width: 760px) {
+    .st-key-goals {
+        padding: var(--pennybook-space-md);
+    }
+
+    .st-key-plan_totals [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap;
+        gap: var(--pennybook-space-sm);
+    }
+
+    .st-key-plan_totals [data-testid="stColumn"] {
+        flex: 1 1 calc(50% - 8px);
+        min-width: 0;
+    }
+}

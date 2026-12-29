@@ -4,46 +4,33 @@
     --receipt-text: #17212E;
     --receipt-border: #DCE2EA;
     --receipt-action: #2457D6;
-    --receipt-font: Inter, system-ui, sans-serif;
     min-width: 0;
-    gap: 16px;
-    padding: 24px;
+    gap: var(--pennybook-space-md);
+    padding: var(--pennybook-space-lg);
     background: var(--receipt-canvas);
     color: var(--receipt-text);
-    font-family: var(--receipt-font);
     font-variant-numeric: tabular-nums;
-}
-
-.st-key-receipts :is(h2, h3, p, input, button, [data-testid="stDateInputField"]) {
-    font-family: var(--receipt-font);
 }
 
 .st-key-receipts :is(h2, h3) {
     padding: 0;
     color: var(--receipt-text);
-    letter-spacing: -0.025em;
-}
-
-.st-key-receipts h2 {
-    font-size: clamp(1.5rem, 3vw, 2rem);
 }
 
 .st-key-receipts h3 {
-    padding-bottom: 8px;
-    font-size: 1.125rem;
+    padding-bottom: var(--pennybook-space-sm);
 }
 
 .st-key-receipts :is(.st-key-receipt_upload, .st-key-receipt_review, .st-key-receipt_match) {
     min-width: 0;
-    gap: 8px;
-    padding: 16px;
+    gap: var(--pennybook-space-sm);
+    padding: var(--pennybook-space-md);
     border-color: var(--receipt-border);
     background: var(--receipt-surface);
 }
 
 .st-key-receipts [data-testid="stWidgetLabel"] p {
     color: var(--receipt-text);
-    font-size: 0.8125rem;
 }
 
 .st-key-receipts [data-testid="stFileUploaderDropzone"] {
@@ -53,7 +40,7 @@
 
 .st-key-receipt_review [data-testid="stHorizontalBlock"] {
     max-width: 880px;
-    gap: 24px;
+    gap: var(--pennybook-space-lg);
 }
 
 .st-key-receipt_review [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child {
@@ -84,11 +71,6 @@
     color: var(--receipt-surface);
 }
 
-.st-key-receipts :is(button, a):focus-visible {
-    outline: 2px solid var(--receipt-action);
-    outline-offset: 2px;
-}
-
 .st-key-receipt_match :is([data-testid="stDataFrame"], .stDataFrameResizable) {
     min-width: 0;
     max-width: 100%;
@@ -104,19 +86,19 @@
 
 .st-key-receipts [data-testid="stText"] {
     color: var(--receipt-text);
-    font-family: var(--receipt-font);
+    font-family: inherit;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
 }
 
 @media (max-width: 760px) {
     .st-key-receipts {
-        padding: 16px;
+        padding: var(--pennybook-space-md);
     }
 
     .st-key-receipt_review [data-testid="stHorizontalBlock"] {
         flex-direction: column;
-        gap: 16px;
+        gap: var(--pennybook-space-md);
     }
 
     .st-key-receipt_review [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {

@@ -93,7 +93,8 @@ def test_empty_state_before_first_import(app):
     assert any("Your budget starts here" in item.value for item in ui.info)
     assert any("No transactions yet. Import a CSV" in item.value for item in ui.info)
     assert not metric_values(ui)
-    assert not any(item.label == "Month" for item in ui.selectbox)
+    assert ui.selectbox(key="selected_month").value == date.today().isoformat()[:7]
+    assert any(item.value == "Goals" for item in ui.header)
     assert ui.selectbox(key="import_account").value == DEFAULT_ACCOUNT_ID
     assert button(ui, "Preview import").disabled
 
@@ -883,3 +884,123 @@ def test_month_over_month_comparison_and_drill_down_follow_the_account_filter(ap
     assert current["Description"].tolist() == ["Card groceries"]
     assert current["Account"].tolist() == ["Rewards Card"]
     assert metric_values(ui) == baseline
+
+    ui.text_input(key="transaction_search").set_value("previous search").run()
+    button(ui, "View in Transactions").click().run()
+    assert not ui.exception
+    assert ui.selectbox(key="selected_month").value == "2024-12"
+    assert ui.selectbox(key="transaction_account").value == card
+    assert ui.selectbox(key="transaction_category").value == "Groceries"
+    assert ui.text_input(key="transaction_search").value == ""
+    ledger = next(table.value for table in ui.dataframe if table.key and table.key.startswith("transactions_"))
+    assert ledger["Description"].tolist() == ["Card groceries"]
+    assert any('window.pennybookNavigation?.go("transactions")' in item.proto.body for item in ui.get("html"))
+    jump_serial = ui.session_state["workspace_jump_serial"]
+
+    button(ui, "Review uncategorized").click().run()
+    assert ui.selectbox(key="transaction_account").value == card
+    assert ui.selectbox(key="transaction_category").value == "Needs Review"
+    assert ui.session_state["workspace_jump_serial"] == jump_serial
+    assert not any('window.pennybookNavigation?.go("transactions")' in item.proto.body for item in ui.get("html"))
+
+
+def test_goals_trip_demo_prefill_and_month_selector_follow_the_workspace(app):
+    ui, database_path = app
+    import_bytes(ui, SAMPLE)
+    actuals = metric_values(ui)
+    month = ui.selectbox(key="selected_month").value
+    db = BudgetDatabase(database_path)
+    db.set_budget_limit(month, "Housing", "1500.75")
+    db.set_budget_limit(month, "Groceries", "399.25")
+    db.set_budget_limit("2026-11", "Groceries", "999.99")
+    ui.run()
+
+    def metric(label):
+        return next(item.value for item in ui.metric if item.label == label)
+
+    ui.text_input(key=f"plan_income_{month}").set_value("2200.00")
+    button(ui, "Prefill from category limits").click().run()
+    assert ui.text_input(key=f"plan_expenses_{month}").value == "1900.00"
+    assert ui.text_input(key=f"plan_income_{month}").value == "2200.00"
+    assert db.monthly_plan(month).planned_expenses_cents == 0
+    button(ui, "Save monthly plan").click().run()
+
+    ui.text_input(key="add_goal_name").set_value("Trip")
+    ui.text_input(key="add_goal_target").set_value("1200.00")
+    ui.date_input(key="add_goal_deadline").set_value(date(2027, 6, 1))
+    button(ui, "Save goal").click().run()
+    goal, = db.list_savings_goals()
+    ui.text_input(key=f"add_allocation_{month}_name").set_value("Trip fund")
+    ui.text_input(key=f"add_allocation_{month}_amount").set_value("100.00")
+    ui.selectbox(key=f"add_allocation_{month}_goal").select(goal.goal_id)
+    button(ui, "Save allocation").click().run()
+    assert not ui.exception
+    assert metric("Earmarked") == "$100.00"
+    assert metric("Left to allocate") == "$200.00"
+    assert any("$0.00 saved" in item.proto.body for item in ui.get("html"))
+
+    contribution_key = f"log_contribution_{goal.goal_id}"
+    ui.date_input(key=f"{contribution_key}_date").set_value(date(2026, 12, 21))
+    ui.text_input(key=f"{contribution_key}_amount").set_value("60.00")
+    button(ui, "Save contribution").click().run()
+    assert not ui.exception
+    progress = next(item.proto.body for item in ui.get("html") if "Progress toward Trip" in item.proto.body)
+    assert "$60.00 saved" in progress and "$1,140.00 remaining" in progress
+    assert 'max="120000" value="6000"' in progress
+    assert metric("Earmarked") == "$100.00"
+    assert metric_values(ui) == actuals
+
+    ui.text_input(key=f"plan_expenses_{month}").set_value("2150.00")
+    button(ui, "Save monthly plan").click().run()
+    assert metric("Shortfall") == "$50.00"
+    ui.selectbox(key="selected_month").select("2026-11").run()
+    assert metric("Earmarked") == "$0.00"
+    assert metric("Expected income") == "$0.00"
+    assert any("$60.00 saved" in item.proto.body for item in ui.get("html"))
+    ui.selectbox(key="selected_month").select(month).run()
+    assert metric("Shortfall") == "$50.00"
+    assert metric("Earmarked") == "$100.00"
+
+    saved, = db.list_savings_goals()
+    contribution, = saved.contributions
+    ui.selectbox(key=f"manage_contribution_{goal.goal_id}").select(contribution.contribution_id).run()
+    ui.text_input(key=f"contribution_{contribution.contribution_id}_amount").set_value("61.28")
+    ui.button(key=f"FormSubmitter:contribution_{contribution.contribution_id}-Save contribution").click().run()
+    assert any("$61.28 saved" in item.proto.body for item in ui.get("html"))
+    button(ui, "Remove contribution").click().run()
+    assert not ui.exception
+    assert any("$0.00 saved" in item.proto.body for item in ui.get("html"))
+    assert metric("Earmarked") == "$100.00"
+    assert metric_values(ui) == actuals
+
+
+def test_goals_and_plans_in_one_demo_are_absent_in_another_demo():
+    first = AppTest.from_file(str(APP_DIR / "streamlit_app.py"), default_timeout=20).run()
+    second = AppTest.from_file(str(APP_DIR / "streamlit_app.py"), default_timeout=20).run()
+    for session in (first, second):
+        button(session, "Try the demo").click().run()
+        assert not session.exception
+    first_dir = first.session_state["public_demo_directory"]
+    second_dir = second.session_state["public_demo_directory"]
+    try:
+        month = first.selectbox(key="selected_month").value
+        first.text_input(key=f"plan_income_{month}").set_value("500")
+        button(first, "Save monthly plan").click().run()
+        first.text_input(key="add_goal_name").set_value("Demo-only trip")
+        first.text_input(key="add_goal_target").set_value("1200")
+        button(first, "Save goal").click().run()
+        first_db = BudgetDatabase(Path(first_dir.name) / "budget.sqlite3")
+        goal, = first_db.list_savings_goals()
+        first.text_input(key=f"log_contribution_{goal.goal_id}_amount").set_value("60")
+        button(first, "Save contribution").click().run()
+        assert any("$60.00 saved" in item.proto.body for item in first.get("html"))
+
+        second.run()
+        assert not first.exception and not second.exception
+        assert next(item.value for item in second.metric if item.label == "Expected income") == "$0.00"
+        assert any(item.value == "No savings goals yet." for item in second.caption)
+        assert first_db.monthly_plan(month).expected_income_cents == 50000
+        assert first_db.list_savings_goals()[0].saved_cents == 6000
+    finally:
+        first_dir.cleanup()
+        second_dir.cleanup()

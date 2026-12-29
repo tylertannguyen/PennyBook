@@ -5,6 +5,7 @@ import os
 import sqlite3
 from base64 import b64encode
 from collections import Counter
+from collections.abc import Callable
 from datetime import date, datetime
 from hashlib import sha256
 from html import escape
@@ -30,6 +31,7 @@ from budget.database import (
     ImportUndoPreview,
     TransactionRef,
 )
+from budget.goals import ALLOCATION_TYPES, GoalContribution, MonthlyPlan, PlanAllocation, SavingsGoal
 from budget.importer import DATE_FORMATS, CsvMapping, ImportValidationError, read_csv_columns
 from budget.receipt_ocr import ReceiptOCRError, extract_receipt_text
 from budget.receipt_text import parse_receipt_text
@@ -74,6 +76,51 @@ def transaction_label(record: dict) -> str:
 
 def reset_category_editor() -> None:
     st.session_state["editor_revision"] = st.session_state.get("editor_revision", 0) + 1
+
+
+def render_workspace_styles() -> None:
+    colors = {
+        "action": st.get_option("theme.primaryColor"),
+        "surface": st.get_option("theme.secondaryBackgroundColor"),
+        "text": st.get_option("theme.textColor"),
+        "border": st.get_option("theme.borderColor"),
+        "error": st.get_option("theme.redTextColor"),
+    }
+    variables = " ".join(f"--workspace-{name}: {value};" for name, value in colors.items() if value)
+    st.html(f"<style>:root {{ {variables} }}</style>")
+    st.html(APP_DIR / "workspace.css")
+
+
+def render_workspace_navigation() -> None:
+    render_workspace_styles()
+    with st.sidebar.container(key="workspace_navigation"):
+        st.markdown("**Pennybook**")
+        st.html(
+            '<nav aria-label="Budget views">'
+            '<a href="#overview">Overview</a>'
+            '<a href="#goals">Goals</a>'
+            '<a href="#transactions">Transactions</a>'
+            '<a href="#recurring-charges">Recurring Charges</a>'
+            '<a href="#receipts">Receipts</a>'
+            '</nav>'
+        )
+
+
+def request_workspace_jump(anchor: str) -> None:
+    serial = st.session_state.get("workspace_jump_serial", 0) + 1
+    st.session_state["workspace_jump_serial"] = serial
+    st.session_state["workspace_jump"] = (anchor, serial)
+
+
+def render_workspace_jumps() -> None:
+    st.html(APP_DIR / "workspace_navigation.html", unsafe_allow_javascript=True)
+    if pending := st.session_state.pop("workspace_jump", None):
+        anchor, serial = pending
+        st.html(
+            f'<script>/* jump {serial} */ requestAnimationFrame(() => '
+            f'window.pennybookNavigation?.go({json.dumps(anchor)}));</script>',
+            unsafe_allow_javascript=True,
+        )
 
 
 def show_import_error(error: Exception) -> None:
@@ -145,7 +192,7 @@ def render_csv_preview(db: BudgetStore, data: bytes, filename: str | None, finan
         st.session_state.pop("csv_preview", None)
         preview = None
 
-    if st.button("Preview import", type="primary"):
+    if st.button("Preview import"):
         st.session_state.pop("csv_preview", None)
         try:
             preview = db.preview_csv(data, mapping, financial_account_id=financial_account_id)
@@ -189,7 +236,7 @@ def render_csv_preview(db: BudgetStore, data: bytes, filename: str | None, finan
         )
     skip_count = sum(item.status == "same_id" for item in preview) + len(skipped_rows)
     st.caption(f"{len(preview) - skip_count} to add · {skip_count} to skip")
-    if st.button("Confirm import", type="primary"):
+    if st.button("Confirm import"):
         try:
             result = db.import_csv(
                 data, mapping=mapping, skip_duplicate_rows=skipped_rows, expected_preview=preview, filename=filename,
@@ -218,7 +265,7 @@ def render_accounts(db: BudgetStore, accounts: dict[str, FinancialAccount]) -> N
         with st.form("create_financial_account", clear_on_submit=True):
             name = st.text_input("Account name")
             kind = st.selectbox("Account type", list(ACCOUNT_TYPES), format_func=ACCOUNT_TYPES.__getitem__)
-            create = st.form_submit_button("Create account", type="primary")
+            create = st.form_submit_button("Create account")
         if create:
             try:
                 account = db.create_account(name, kind)
@@ -312,7 +359,7 @@ def render_import_undo(db: BudgetStore, preview: ImportUndoPreview) -> None:
         st.session_state.pop("import_undo_target", None)
         st.rerun()
     if confirm.button(
-        "Confirm undo", type="primary", key=f"confirm_import_undo_{batch.batch_id}_{count}",
+        "Confirm undo", key=f"confirm_import_undo_{batch.batch_id}_{count}",
         disabled=bool(preview.protected_transactions),
     ):
         try:
@@ -560,17 +607,26 @@ def render_transaction_details(
                     st.rerun()
 
 
-def clear_transaction_filters(category: str = "All categories") -> None:
+def set_transaction_category(category: str) -> None:
     st.session_state["transaction_search"] = ""
     st.session_state["transaction_category"] = category
-    st.session_state["transaction_account"] = None
     st.session_state["review_all_months"] = False
     reset_category_editor()
 
 
+def clear_transaction_filters(category: str = "All categories") -> None:
+    st.session_state["transaction_account"] = None
+    set_transaction_category(category)
+
+
 def open_review_inbox() -> None:
     clear_transaction_filters(NEEDS_REVIEW)
-    st.session_state["focus_review_inbox"] = True
+    request_workspace_jump("transactions")
+
+
+def open_spending_transactions(category: str) -> None:
+    set_transaction_category(category)
+    request_workspace_jump("transactions")
 
 
 def save_categories(
@@ -609,7 +665,7 @@ def render_review_rows(db: BudgetStore, matching: list[dict], rows: list[dict], 
             "Category to apply", [category for category in CATEGORIES if category != UNCATEGORIZED], index=None,
         )
         remember = len(selected) == 1 and st.checkbox(RULE_OPTION, help=RULE_HELP)
-        apply_clicked = st.form_submit_button("Apply category", type="primary")
+        apply_clicked = st.form_submit_button("Apply category")
     if apply_clicked:
         if category is None:
             st.error("Choose a category to apply.")
@@ -641,25 +697,10 @@ def ledger_table_data(transactions: list[dict]) -> tuple[list[dict], dict]:
     return rows, columns
 
 
-def render_ledger(
-    db: BudgetStore, month: str | None, transactions: list[dict], accounts: dict[str, FinancialAccount],
-) -> None:
+def render_transaction_toolbar(
+    month: str | None, accounts: dict[str, FinancialAccount],
+) -> tuple[str, str, str | None, bool]:
     st.header("Transactions", anchor="transactions")
-    if st.session_state.pop("focus_review_inbox", False):
-        # Scroll within the current Streamlit session so a demo keeps its workspace.
-        st.html(
-            """<script>
-            requestAnimationFrame(() => {
-                const heading = document.getElementById("transactions");
-                if (heading) {
-                    heading.setAttribute("tabindex", "-1");
-                    heading.scrollIntoView({block: "start"});
-                    heading.focus({preventScroll: true});
-                }
-            });
-            </script>""",
-            unsafe_allow_javascript=True,
-        )
     with st.container(key="transactions_toolbar"):
         if month is not None:
             search, category_control, account_control, actions = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
@@ -676,8 +717,30 @@ def render_ledger(
             )
         else:
             actions = st.container()
-        actions.html('<a class="ledger-import" href="#import-csv">Import CSV</a>')
+        actions.button(
+            "Import CSV", key="transactions_import_action", type="primary",
+            on_click=request_workspace_jump, args=("import-csv",),
+        )
+    if month is None:
+        return "", "All categories", None, False
 
+    reviewing = selected_category == NEEDS_REVIEW
+    with st.container(key="transactions_review_actions", horizontal=True, vertical_alignment="center"):
+        st.button(
+            "All transactions" if reviewing else "Review uncategorized",
+            key="toggle_transaction_review", on_click=set_transaction_category,
+            args=("All categories" if reviewing else NEEDS_REVIEW,),
+        )
+        all_months = reviewing and st.checkbox(
+            "Include all months", key="review_all_months", on_change=reset_category_editor,
+        )
+    return query, selected_category, account_filter, all_months
+
+
+def render_ledger(
+    db: BudgetStore, month: str | None, transactions: list[dict],
+    query: str, selected_category: str, account_filter: str | None, all_months: bool,
+) -> None:
     if month is None:
         st.info("No transactions yet. Import a CSV to start your ledger.")
         return
@@ -685,9 +748,6 @@ def render_ledger(
         st.success(notice)
 
     reviewing = selected_category == NEEDS_REVIEW
-    all_months = reviewing and st.checkbox(
-        "Include all months", key="review_all_months", on_change=reset_category_editor,
-    )
     period = "All months" if all_months else month_label(month)
     visible_transactions = db.list_uncategorized_transactions() if all_months else transactions
     if not visible_transactions and not reviewing:
@@ -739,7 +799,7 @@ def render_ledger(
                 RULE_OPTION, key=f"{editor_key}_remember",
                 help=f"{RULE_HELP} Available when saving a category for one transaction.",
             )
-            save_clicked = st.form_submit_button("Save categories", type="primary")
+            save_clicked = st.form_submit_button("Save categories")
 
         if save_clicked:
             changes = {
@@ -869,7 +929,7 @@ def render_category_budgets(db: BudgetStore, month: str, spending: dict[str, int
     else:
         st.caption("No budget set for this month.")
 
-    with st.expander("Set limit"):
+    with st.expander("Set limit", key="set_overview_limit"):
         category = st.selectbox("Budget category", CATEGORIES, key=f"budget_category_{month}")
         current_limit = limits.get(category)
         initial_value = ""
@@ -883,7 +943,7 @@ def render_category_budgets(db: BudgetStore, month: str, spending: dict[str, int
                 help="Enter a positive amount with up to two decimal places.",
             )
             save, remove = st.columns(2)
-            save_clicked = save.form_submit_button("Save limit", type="primary")
+            save_clicked = save.form_submit_button("Save limit")
             remove_clicked = remove.form_submit_button("Remove limit", disabled=current_limit is None)
 
     if save_clicked or remove_clicked:
@@ -911,29 +971,30 @@ def render_category_spending(spending: dict[str, int], has_transactions: bool) -
     rows = [{"Category": category, "Spending (USD)": spending[category] / 100, "Amount": usd(spending[category])}
             for category in categories]
     label_space = 16 + 8 * max(len(row["Amount"]) for row in rows)
+    text_color = st.get_option("theme.textColor")
     st.vega_lite_chart(
         rows,
         {
             "height": {"step": 32},
-            "background": "#FFFFFF",
+            "background": "transparent",
             "encoding": {"y": {
                 "field": "Category", "type": "nominal", "sort": categories,
                 "axis": {"title": None, "domain": False, "ticks": False, "labelPadding": 8, "labelLimit": 110},
             }},
             "layer": [
                 {
-                    "mark": {"type": "bar", "size": 12, "cornerRadiusEnd": 4, "color": "#17212E", "opacity": 0.55},
+                    "mark": {"type": "bar", "size": 12, "cornerRadiusEnd": 4, "color": text_color, "opacity": 0.55},
                     "encoding": {"x": {
                         "field": "Spending (USD)", "type": "quantitative", "axis": None,
                         "scale": {"nice": False, "range": [0, {"expr": f"max(1, width - {label_space})"}]},
                     }},
                 },
                 {
-                    "mark": {"type": "text", "align": "right", "color": "#17212E", "fontSize": 13},
+                    "mark": {"type": "text", "align": "right", "color": text_color, "fontSize": 13},
                     "encoding": {"x": {"value": {"expr": "width"}}, "text": {"field": "Amount"}},
                 },
             ],
-            "config": {"view": {"stroke": None}, "axis": {"labelColor": "#17212E", "labelFontSize": 13}},
+            "config": {"view": {"stroke": None}, "axis": {"labelColor": text_color, "labelFontSize": 13}},
         },
         theme=None, width="stretch",
     )
@@ -1002,6 +1063,7 @@ def render_spending_comparison(db: BudgetStore, month: str, accounts: dict[str, 
             category = report.categories[selected[0]]
             with st.container(key="overview_comparison_details"):
                 st.markdown(f"#### {category.category} transactions")
+                st.button("View in Transactions", on_click=open_spending_transactions, args=(category.category,))
                 render_period_expenses(
                     "This Period", category.current_expenses, category.current_cents, report.current_has_transactions,
                 )
@@ -1011,52 +1073,281 @@ def render_spending_comparison(db: BudgetStore, month: str, accounts: dict[str, 
 
 
 def render_overview(
-    db: BudgetStore, demo_data: bool, accounts: dict[str, FinancialAccount], *, personal: bool = False,
-) -> tuple[str | None, list[dict]]:
+    db: BudgetStore, demo_data: bool, accounts: dict[str, FinancialAccount], months: list[str], today: date,
+    *, personal: bool = False,
+) -> tuple[str, list[dict]]:
     st.html(APP_DIR / "overview.css")
-    months = db.list_months()
+    planning_months = db.list_planning_months()
+    years = {int(month[:4]) for month in (*months, *planning_months)}
+    years.update((today.year, min(today.year + 1, date.max.year)))
+    options = [f"{year:04d}-{month:02d}" for year in sorted(years, reverse=True) for month in range(12, 0, -1)]
     with st.container(key="overview_heading"):
-        badge = '<span class="overview-demo">Demo data</span>' if demo_data else ""
-        st.html(f'<div class="overview-identity">Pennybook{badge}</div>')
-        title, month_control = st.columns([2, 1], vertical_alignment="center")
-        title.title("Overview")
-        if months:
-            # Offer empty months within imported years, while defaulting to actual data.
-            years = sorted({month[:4] for month in months}, reverse=True)
-            options = [f"{year}-{month:02d}" for year in years for month in range(12, 0, -1)]
-            if st.session_state.get("selected_month") not in options:
-                st.session_state["selected_month"] = months[0]
-            selected_month = month_control.selectbox("Month", options, format_func=month_label, key="selected_month")
+        if demo_data:
+            st.html('<p class="overview-demo">Demo data</p>')
+        title, month_control, actions = st.columns([2, 1, 1], vertical_alignment="center")
+        title.title("Overview", anchor="overview")
+        if st.session_state.get("selected_month") not in options:
+            st.session_state["selected_month"] = months[0] if months else today.isoformat()[:7]
+        selected_month = month_control.selectbox("Month", options, format_func=month_label, key="selected_month")
 
-    if not months:
-        st.info("Your budget starts here. Import a CSV to see your spending and limits.")
-        if personal:
-            with st.container(horizontal=True):
-                st.html('<a class="overview-import" href="#import-csv">Import a bank statement</a>')
-                st.html('<a class="overview-skip" href="#recurring-charges">Skip setup</a>')
-        else:
-            st.html('<a class="overview-import" href="#import-csv">Import CSV</a>')
-        return None, []
+    transactions = db.list_transactions(selected_month) if months else []
+    if months:
+        review_count = sum(row["category"] == UNCATEGORIZED and not row["is_transfer"] for row in transactions)
+        actions.button(f"{NEEDS_REVIEW} · {review_count:,}", type="primary", on_click=open_review_inbox)
+    else:
+        actions.button(
+            "Import a bank statement" if personal else "Import CSV", key="overview_import_action",
+            type="primary", on_click=request_workspace_jump, args=("import-csv",),
+        )
 
-    summary = db.monthly_summary(selected_month)
-    with st.container(border=True, key="overview_totals"):
-        credits, spending, net = st.columns(3, gap=None)
-        credits.metric("Total credits", usd(summary.credits_cents))
-        spending.metric("Spending", usd(summary.spending_cents))
-        net.metric("Net cash flow", usd(summary.net_cents))
+    with st.container(key="overview_body"):
+        if not months:
+            st.info("Your budget starts here. Import a CSV to see your spending and limits.")
+            if personal:
+                st.html('<a href="#recurring-charges">Skip setup</a>')
+            return selected_month, transactions
 
-    transactions = db.list_transactions(selected_month)
-    review_count = sum(row["category"] == UNCATEGORIZED and not row["is_transfer"] for row in transactions)
-    st.button(f"{NEEDS_REVIEW} · {review_count:,}", on_click=open_review_inbox)
-    by_category = db.spending_by_category(selected_month)
-    with st.container(key="overview_panels"):
-        chart, budgets = st.columns([1.1, 1])
-        with chart, st.container(border=True, key="overview_spending"):
-            render_category_spending(by_category, bool(transactions))
-        with budgets, st.container(border=True, key="overview_budgets"):
-            render_category_budgets(db, selected_month, by_category)
-    render_spending_comparison(db, selected_month, accounts)
+        summary = db.monthly_summary(selected_month)
+        with st.container(border=True, key="overview_totals"):
+            credits, spending, net = st.columns(3, gap=None)
+            credits.metric("Total credits", usd(summary.credits_cents))
+            spending.metric("Spending", usd(summary.spending_cents))
+            net.metric("Net cash flow", usd(summary.net_cents))
+
+        by_category = db.spending_by_category(selected_month)
+        with st.container(key="overview_panels"):
+            budgets, chart = st.columns([1, 1.1])
+            with budgets, st.container(border=True, key="overview_budgets"):
+                render_category_budgets(db, selected_month, by_category)
+            with chart, st.container(border=True, key="overview_spending"):
+                render_category_spending(by_category, bool(transactions))
+        render_spending_comparison(db, selected_month, accounts)
     return selected_month, transactions
+
+
+def amount_field_value(cents: int | None) -> str:
+    return usd(cents).removeprefix("$").replace(",", "") if cents is not None else ""
+
+
+def save_goals_change(action: Callable, notice: str, *args, **kwargs) -> None:
+    try:
+        action(*args, **kwargs)
+    except (ValueError, sqlite3.Error, BudgetStorageError) as error:
+        st.error(str(error))
+    else:
+        st.session_state["goals_notice"] = notice
+        st.rerun()
+
+
+def distinct_record_labels(records: dict[str, str]) -> dict[str, str]:
+    counts = Counter(records.values())
+    return {key: f"{label} · {key}" if counts[label] > 1 else label for key, label in records.items()}
+
+
+def select_goal_record(label: str, records: dict[str, str], *, key: str) -> str | None:
+    if st.session_state.get(key) not in records:
+        st.session_state.pop(key, None)
+    labels = distinct_record_labels(records)
+    return st.selectbox(label, list(labels), index=None, key=key, format_func=labels.__getitem__)
+
+
+def prefill_plan_expenses(key: str, cents: int) -> None:
+    st.session_state[key] = amount_field_value(cents)
+
+
+def render_plan_inputs(db: BudgetStore, month: str, plan: MonthlyPlan) -> None:
+    limits = db.list_budget_limits(month)
+    total = sum(limits.values())
+    expenses_key = f"plan_expenses_{month}"
+    with st.expander("Edit monthly plan"):
+        with st.form(f"monthly_plan_inputs_{month}", border=False):
+            income_control, expense_control = st.columns(2)
+            income = income_control.text_input(
+                "Expected income (USD)", value=amount_field_value(plan.expected_income_cents), key=f"plan_income_{month}",
+            )
+            expenses = expense_control.text_input(
+                "Planned expenses (USD)", value=amount_field_value(plan.planned_expenses_cents), key=expenses_key,
+            )
+            with st.container(horizontal=True):
+                save = st.form_submit_button("Save monthly plan", type="primary")
+                st.form_submit_button(
+                    "Prefill from category limits", disabled=not limits,
+                    help=f"Use the total of this month's category limits ({usd(total)})." if limits
+                    else "Set a category limit for this month to use it here.",
+                    on_click=prefill_plan_expenses, args=(expenses_key, total),
+                )
+        if save:
+            save_goals_change(db.save_monthly_plan, "Monthly plan saved.", month, income, expenses)
+
+
+def render_plan_allocation_form(
+    db: BudgetStore, month: str, goal_labels: dict[str, str], allocation: PlanAllocation | None = None,
+) -> None:
+    key = f"allocation_{allocation.allocation_id}" if allocation else f"add_allocation_{month}"
+    with st.form(key, border=False, clear_on_submit=allocation is None):
+        name = st.text_input("Allocation name", value=allocation.name if allocation else "", key=f"{key}_name")
+        kinds = list(ALLOCATION_TYPES)
+        kind = st.selectbox(
+            "Allocation type", kinds, index=kinds.index(allocation.kind) if allocation else 0,
+            format_func=ALLOCATION_TYPES.__getitem__, key=f"{key}_kind",
+        )
+        amount = st.text_input(
+            "Allocation amount (USD)", value=amount_field_value(allocation.amount_cents if allocation else None),
+            key=f"{key}_amount",
+        )
+        options = [None, *goal_labels]
+        goal_id = st.selectbox(
+            "Linked goal (optional)", options, index=options.index(allocation.goal_id) if allocation else 0,
+            format_func=lambda item: "No goal" if item is None else goal_labels[item], key=f"{key}_goal",
+        )
+        save = st.form_submit_button("Save allocation", type="primary")
+        remove = allocation is not None and st.form_submit_button("Remove allocation")
+    if remove and allocation is not None:
+        save_goals_change(db.remove_plan_allocation, "Allocation removed.", month, allocation.allocation_id)
+    elif save:
+        save_goals_change(
+            db.save_plan_allocation, "Allocation saved.", month, name, kind, amount,
+            goal_id=goal_id, allocation_id=allocation.allocation_id if allocation else None,
+        )
+
+
+def render_monthly_plan(db: BudgetStore, month: str, plan: MonthlyPlan, goal_labels: dict[str, str]) -> None:
+    with st.container(border=True, key="monthly_plan"):
+        st.subheader("Monthly plan")
+        st.caption(month_label(month))
+        with st.container(key="plan_totals"):
+            income, expenses, earmarked, balance = st.columns(4)
+            income.metric("Expected income", usd(plan.expected_income_cents))
+            expenses.metric("Planned expenses", usd(plan.planned_expenses_cents))
+            earmarked.metric("Earmarked", usd(plan.earmarked_cents))
+            left = plan.left_cents
+            if left < 0:
+                balance.container(key="plan_shortfall").metric("Shortfall", usd(-left))
+            else:
+                balance.metric("Left to allocate", usd(left))
+        render_plan_inputs(db, month, plan)
+
+        st.markdown("#### Allocations")
+        if plan.allocations:
+            st.dataframe(
+                [{
+                    "Name": item.name, "Type": ALLOCATION_TYPES[item.kind],
+                    "Linked goal": goal_labels.get(item.goal_id, "—"), "Amount": usd(item.amount_cents),
+                } for item in plan.allocations],
+                hide_index=True, width="stretch", row_height=34, key=f"plan_allocations_{month}",
+                column_config={"Amount": st.column_config.TextColumn(alignment="right")},
+            )
+        else:
+            st.caption("No allocations for this month.")
+        with st.container(horizontal=True):
+            with st.popover("Add allocation", type="primary"):
+                render_plan_allocation_form(db, month, goal_labels)
+            if plan.allocations:
+                allocations = {item.allocation_id: item for item in plan.allocations}
+                with st.popover("Manage allocations"):
+                    selected = select_goal_record(
+                        "Allocation to edit",
+                        {key: f"{item.name} · {usd(item.amount_cents)}" for key, item in allocations.items()},
+                        key=f"manage_allocation_{month}",
+                    )
+                    if selected is not None:
+                        render_plan_allocation_form(db, month, goal_labels, allocations[selected])
+
+
+def render_goal_form(db: BudgetStore, goal: SavingsGoal | None = None) -> None:
+    key = f"edit_goal_{goal.goal_id}" if goal else "add_goal"
+    with st.form(key, border=False, clear_on_submit=goal is None):
+        name = st.text_input("Goal name", value=goal.name if goal else "", key=f"{key}_name")
+        target = st.text_input(
+            "Target amount (USD)", value=amount_field_value(goal.target_cents if goal else None), key=f"{key}_target",
+        )
+        deadline = st.date_input(
+            "Deadline (optional)", value=goal.deadline if goal else None, min_value=date.min, max_value=date.max,
+            format="YYYY-MM-DD", key=f"{key}_deadline",
+        )
+        save = st.form_submit_button("Save goal", type="primary")
+    if save:
+        save_goals_change(
+            db.save_savings_goal, "Goal saved.", name, target, deadline, goal_id=goal.goal_id if goal else None,
+        )
+
+
+def render_goal_contribution_form(
+    db: BudgetStore, goal_id: str, today: date, contribution: GoalContribution | None = None,
+) -> None:
+    key = f"contribution_{contribution.contribution_id}" if contribution else f"log_contribution_{goal_id}"
+    with st.form(key, border=False, clear_on_submit=contribution is None):
+        recorded = st.date_input(
+            "Contribution date", value=contribution.contribution_date if contribution else today,
+            min_value=date.min, max_value=date.max, format="YYYY-MM-DD", key=f"{key}_date",
+        )
+        amount = st.text_input(
+            "Contribution amount (USD)", value=amount_field_value(contribution.amount_cents if contribution else None),
+            key=f"{key}_amount",
+        )
+        save = st.form_submit_button("Save contribution", type="primary")
+        remove = contribution is not None and st.form_submit_button("Remove contribution")
+    if remove and contribution is not None:
+        save_goals_change(db.remove_goal_contribution, "Contribution removed.", goal_id, contribution.contribution_id)
+    elif save:
+        save_goals_change(
+            db.save_goal_contribution, "Contribution saved.", goal_id, recorded, amount,
+            contribution_id=contribution.contribution_id if contribution else None,
+        )
+
+
+def render_savings_goal(db: BudgetStore, goal: SavingsGoal, today: date) -> None:
+    name = escape(goal.name)
+    saved = goal.saved_cents
+    with st.container(border=True, key=f"savings_goal_{goal.goal_id}"):
+        st.html(
+            f'<div class="goal-progress"><h4>{name}</h4>'
+            f'<p><strong>{usd(saved)} saved</strong> of {usd(goal.target_cents)} · {usd(goal.remaining_cents)} remaining</p>'
+            f'<progress aria-label="Progress toward {name}" max="{goal.target_cents}" '
+            f'value="{min(saved, goal.target_cents)}"></progress></div>'
+        )
+        if goal.deadline:
+            st.caption(f"Deadline · {goal.deadline}")
+        with st.container(horizontal=True):
+            with st.popover("Log contribution", type="primary"):
+                render_goal_contribution_form(db, goal.goal_id, today)
+            with st.popover("Edit goal"):
+                render_goal_form(db, goal)
+        with st.expander("Contributions"):
+            if not goal.contributions:
+                st.caption("No contributions recorded.")
+                return
+            st.dataframe(
+                [{"Date": item.contribution_date.isoformat(), "Amount": usd(item.amount_cents)} for item in goal.contributions],
+                hide_index=True, width="stretch", row_height=34, key=f"goal_contributions_{goal.goal_id}",
+                column_config={"Amount": st.column_config.TextColumn(alignment="right")},
+            )
+            contributions = {item.contribution_id: item for item in goal.contributions}
+            selected = select_goal_record(
+                "Contribution to edit",
+                {key: f"{item.contribution_date} · {usd(item.amount_cents)}" for key, item in contributions.items()},
+                key=f"manage_contribution_{goal.goal_id}",
+            )
+            if selected is not None:
+                render_goal_contribution_form(db, goal.goal_id, today, contributions[selected])
+
+
+def render_goals(db: BudgetStore, month: str, today: date) -> None:
+    st.html(APP_DIR / "goals.css")
+    st.header("Goals", anchor="goals")
+    if notice := st.session_state.pop("goals_notice", None):
+        st.success(notice)
+    plan = db.monthly_plan(month)
+    goals = db.list_savings_goals()
+    render_monthly_plan(db, month, plan, distinct_record_labels({goal.goal_id: goal.name for goal in goals}))
+    st.subheader("Savings goals")
+    st.caption("Log contributions to record savings. Monthly allocations show what you plan to set aside.")
+    with st.popover("Add goal", type="primary"):
+        render_goal_form(db)
+    if not goals:
+        st.caption("No savings goals yet.")
+    for goal in goals:
+        render_savings_goal(db, goal, today)
 
 
 def render_confirmed_ledger(charges: list[RecurringCharge]) -> None:
@@ -1247,7 +1538,7 @@ def render_upcoming_bills(db: BudgetStore, confirmed: list[RecurringCharge]) -> 
 def render_recurring_charges(db: BudgetStore, *, has_history: bool) -> None:
     with st.container(key="recurring_charges"):
         st.html(APP_DIR / "recurring.css")
-        st.header("Recurring Charges")
+        st.header("Recurring Charges", anchor="recurring-charges")
         charges = db.list_recurring_charges()
         confirmed = [charge for charge in charges if charge.decision == "confirmed"]
         with st.container(border=True, key="recurring_confirmed"):
@@ -1320,24 +1611,34 @@ def render_workspace(
 ) -> None:
     personal = mode == "account"
     public_demo = mode == "demo"
+    render_workspace_navigation()
     overview = st.container(key="overview")
+    goals = st.container(key="goals")
     try:
         accounts = {account.financial_account_id: account for account in db.list_accounts()}
         with st.container(key="transactions"):
             st.html(APP_DIR / "transactions.css")
-            ledger = st.container()
-            render_accounts(db, accounts)
-            render_import_panel(db, accounts, public_demo=public_demo)
-            render_import_history(db)
+            transaction_header = st.container(key="transactions_heading")
+            with st.container(key="transactions_body"):
+                ledger = st.container()
+                render_accounts(db, accounts)
+                render_import_panel(db, accounts, public_demo=public_demo)
+                render_import_history(db)
 
         render_receipt_matching(db, mode=mode)
         # Process imports and undo before registering the month and ledger widgets.
+        months = db.list_months()
+        today = workspace_today()
         with overview:
-            selected_month, transactions = render_overview(db, demo_data or public_demo, accounts, personal=personal)
+            selected_month, transactions = render_overview(
+                db, demo_data or public_demo, accounts, months, today, personal=personal,
+            )
+        ledger_month = selected_month if months else None
+        with transaction_header:
+            query, category, account_filter, all_months = render_transaction_toolbar(ledger_month, accounts)
         with ledger:
-            render_ledger(db, selected_month, transactions, accounts)
-            if selected_month is not None:
-                account_filter = st.session_state.get("transaction_account")
+            render_ledger(db, ledger_month, transactions, query, category, account_filter, all_months)
+            if months:
                 account_rows = [
                     row for row in transactions if account_filter in (None, row["financial_account_id"])
                 ]
@@ -1346,7 +1647,10 @@ def render_workspace(
                 if len(accounts) > 1:
                     render_transfers(db, selected_month)
             render_category_rules(db)
-        render_recurring_charges(db, has_history=selected_month is not None)
+        with goals:
+            render_goals(db, selected_month, today)
+        render_recurring_charges(db, has_history=bool(months))
+        render_workspace_jumps()
     except BudgetStorageError as exc:
         st.error(str(exc))
     except sqlite3.Error as exc:

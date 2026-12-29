@@ -30,8 +30,8 @@ Streamlit binds to your own computer and usage telemetry is disabled.
 
 Local mode needs no Google or PostgreSQL setup. It creates
 `data/budget.sqlite3` alongside `app.py`. Transactions, import
-history, category edits, monthly limits, recurring decisions, and receipt
-attachments persist across restarts. Keep personal CSVs and receipt photos
+history, category edits, monthly limits, plans, savings goals, recurring decisions,
+and receipt attachments persist across restarts. Keep personal CSVs and receipt photos
 outside the checkout or in its ignored `work/` folder. The `data/` folder is
 ignored. Back up the SQLite file while the app is stopped.
 
@@ -51,8 +51,8 @@ and confirm the matched expense. Open a private browser window for a fresh demo.
 Choose **Continue with Google** for a personal workspace once the secrets below
 are set. On first sign-in, **Import a bank statement** takes you to the CSV
 preview workflow. **Skip setup** lets you browse the workspace immediately. Your
-account and **Sign out** appear in the sidebar. Transactions, budgets, recurring
-decisions, import history, and receipts are saved in PostgreSQL and appear on
+account and **Sign out** appear in the sidebar. Transactions, budgets, plans, savings
+goals, recurring decisions, import history, and receipts are saved in PostgreSQL and appear on
 return. Hosted receipt details are entered manually. Optional OCR is available in
 local mode.
 
@@ -101,8 +101,9 @@ local mode.
 
    Apply migrations [001](migrations/001_hosted_workspaces.sql),
    [002](migrations/002_category_rules.sql),
-   [003](migrations/003_financial_accounts_and_transfers.sql), and
-   [004](migrations/004_upcoming_bills.sql) in order as the
+   [003](migrations/003_financial_accounts_and_transfers.sql),
+   [004](migrations/004_upcoming_bills.sql), and
+   [005](migrations/005_goals.sql) in order as the
    migration owner. For an existing workspace, start with its first unapplied
    migration. Use a private libpq service for the migration connection.
 
@@ -110,7 +111,7 @@ local mode.
    psql 'service=PENNYBOOK_STAGING_MIGRATIONS' -X -v ON_ERROR_STOP=1 \
      -f migrations/001_hosted_workspaces.sql -f migrations/002_category_rules.sql \
      -f migrations/003_financial_accounts_and_transfers.sql \
-     -f migrations/004_upcoming_bills.sql
+     -f migrations/004_upcoming_bills.sql -f migrations/005_goals.sql
    ```
 
    Use the runtime login in the app’s connection URL and keep the migration owner
@@ -383,6 +384,24 @@ descriptions, and amounts are read-only in the app.
 Enter a positive USD amount with up to two decimal places. Spending reflects
 expenses in the selected month and updates when you import or save categories.
 
+## Monthly plan and savings goals demo
+
+1. Open **Goals** and use the **Month** selector in Overview. Under **Edit monthly
+   plan**, enter expected income of `2200.00` and planned expenses of `1900.00`,
+   then click **Save monthly plan**. If you already set category limits in that
+   month, **Prefill from category limits** fills in the editable expense field.
+2. Under **Savings goals**, click **Add goal** and save **Trip** with a target
+   of **$1,200.00** and an optional deadline. In **Add allocation**, choose
+   **Savings**, enter **Trip fund** and `100.00`, and link it
+   to **Trip**. The monthly plan shows **$100.00 earmarked** and **$200.00 left to
+   allocate**. The goal starts at **$0.00 saved**.
+3. On **Trip**, click **Log contribution** and record `60.00` with a date.
+   Trip shows **$60.00 saved** and **$1,140.00 remaining**. The plan still shows
+   **$100.00 earmarked**, and Overview's actual totals stay the same.
+4. Use **Manage allocations**, **Edit goal**, or **Contributions** to revise
+   entries. Switch months in Overview to see a separate plan and the same
+   savings goal progress.
+
 ## Recurring charges and demo
 
 The **Recurring Charges** section analyzes expenses across all imported history,
@@ -488,6 +507,8 @@ Import history tests cover overlapping ownership, receipt protection, undo rollb
 refreshed totals, legacy transactions, and re-importing an undone file.
 Category budget tests cover saving and removing limits, month isolation, invalid
 amounts, zero spending, overspending, and updates after imports and category edits.
+Goals tests cover plan shortfalls, category-limit prefill, linked allocations,
+recorded contributions, edits, month isolation, and workspace isolation.
 Review tests cover single and bulk edits, older months, rule normalization,
 replacement, preview and undo, and isolation across workspaces and demo sessions.
 Transfer tests cover existing-data migration, duplicate IDs across accounts,
@@ -549,6 +570,7 @@ budget/receipt_ocr.py          Optional local Tesseract invocation
 budget/receipt_text.py         Receipt text parsing
 budget/recurring.py            Pure monthly-charge matching rule
 budget/bills.py                Date scheduling and upcoming bill forecast
+budget/goals.py                Monthly plan and savings goal totals
 sample_data/transactions.csv   Synthetic two-month demo
 sample_data/portfolio_demo.csv Synthetic ledger with a monthly subscription
 sample_data/bank_statement.csv  Synthetic bank-style CSV without transaction IDs

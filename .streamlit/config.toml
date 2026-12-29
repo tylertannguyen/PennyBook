@@ -5,8 +5,22 @@ headless = true
 gatherUsageStats = false
 
 [theme]
-primaryColor = "#157A6E"
-backgroundColor = "#FAFBF8"
-secondaryBackgroundColor = "#EFF2EB"
-textColor = "#18352E"
-font = "sans serif"
+base = "light"
+primaryColor = "#2457D6"
+backgroundColor = "#F6F8FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#17212E"
+borderColor = "#DCE2EA"
+dataframeBorderColor = "#DCE2EA"
+dataframeHeaderBackgroundColor = "#F6F8FA"
+linkColor = "#2457D6"
+redTextColor = "#A82925"
+font = "system-ui, sans-serif"
+baseFontSize = 16
+baseFontWeight = 400
+headingFontSizes = ["1.5rem", "1.5rem", "1.125rem", "1rem"]
+headingFontWeights = [400, 400, 500, 600]
+baseRadius = "8px"
+buttonRadius = "8px"
+showWidgetBorder = true
+showSidebarBorder = true
